@@ -1,0 +1,26 @@
+[package]
+name = "slack"
+version = "0.2.0"
+edition = "2024"
+description = "Agent-friendly local Slack CLI with full MCP feature parity and strict write safety"
+license = "MIT"
+repository = "https://github.com/dberkerdem/slack-cli"
+
+[dependencies]
+aes = "0.9.4"
+base64 = "0.23.1"
+cbc = "0.2.1"
+clap = { version = "4.6.10", features = ["derive"] }
+hmac = "0.13.0"
+pbkdf2 = "0.13.0"
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "form", "rustls"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+snap = "1.1.2"
+toml = "1.2.3"
+url = "2.5.9"
+walkdir = "3.1.0"

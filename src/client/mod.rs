@@ -1,0 +1,297 @@
+mod actions;
+mod channels;
+mod inbox;
+mod messages;
+pub mod models;
+mod usergroups;
+mod users;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use crate::config::{
+    DEFAULT_CHANNEL_CACHE_TTL_SECS, DEFAULT_HTTP_TIMEOUT_SECS, DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_RETRIES, DEFAULT_USER_CACHE_TTL_SECS, cache_dir_from, default_cache_dir,
+};
+pub use models::*;
+
+use crate::config::AppConfig;
+use crate::error::{Result, SlackError};
+use crate::policy::WritePolicy;
+use crate::session::{SlackSession, build_http_client_with_timeout};
+
+#[derive(Debug, Clone)]
+pub struct SlackEndpoints {
+    pub api_base: String,
+    pub edge_base: String,
+}
+
+impl SlackEndpoints {
+    pub fn production() -> Self {
+        Self::for_domain("slack.com")
+    }
+
+    pub fn for_domain(domain: &str) -> Self {
+        Self {
+            api_base: format!("https://{domain}/api"),
+            edge_base: format!("https://edgeapi.{domain}/cache"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct CachedChannels {
+    pub fetched_at: u64,
+    pub channels: Vec<ChannelInfo>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(super) struct CachedUsers {
+    pub users: BTreeMap<String, CachedUserEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CachedUserEntry {
+    pub fetched_at: u64,
+    pub user: UserInfo,
+}
+
+pub struct SlackClient {
+    pub session: SlackSession,
+    endpoints: SlackEndpoints,
+    pub policy: WritePolicy,
+    cache_dir: PathBuf,
+    channel_cache_ttl_secs: u64,
+    user_cache_ttl_secs: u64,
+    http: Client,
+    user_cache: CachedUsers,
+    user_cache_dirty: bool,
+    channel_names_cache: BTreeMap<String, String>,
+    max_retries: usize,
+    sleep_fn: Box<dyn FnMut(Duration)>,
+}
+
+impl SlackClient {
+    pub fn new(session: SlackSession, policy: WritePolicy) -> Self {
+        Self::with_config(
+            session,
+            SlackEndpoints::production(),
+            policy,
+            default_cache_dir(),
+            DEFAULT_MAX_RETRIES,
+            Box::new(std::thread::sleep),
+        )
+    }
+
+    pub fn from_app_config(session: SlackSession, policy: WritePolicy, cfg: &AppConfig) -> Self {
+        let mut client = Self::with_config(
+            session,
+            SlackEndpoints::production(),
+            policy,
+            cfg.paths.cache_dir.clone(),
+            cfg.defaults.max_retries,
+            Box::new(std::thread::sleep),
+        );
+        client.channel_cache_ttl_secs = cfg.defaults.channel_cache_ttl_secs;
+        client.user_cache_ttl_secs = cfg.defaults.user_cache_ttl_secs;
+        client.http =
+            build_http_client_with_timeout(Duration::from_secs(cfg.defaults.http_timeout_secs));
+        client
+    }
+
+    pub fn with_config(
+        session: SlackSession,
+        endpoints: SlackEndpoints,
+        policy: WritePolicy,
+        cache_dir: PathBuf,
+        max_retries: usize,
+        sleep_fn: Box<dyn FnMut(Duration)>,
+    ) -> Self {
+        let user_cache = Self::load_user_cache(&cache_dir, &session.team_id);
+        let mut client = Self {
+            session,
+            endpoints,
+            policy,
+            cache_dir,
+            channel_cache_ttl_secs: DEFAULT_CHANNEL_CACHE_TTL_SECS,
+            user_cache_ttl_secs: DEFAULT_USER_CACHE_TTL_SECS,
+            http: build_http_client_with_timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS)),
+            user_cache,
+            user_cache_dirty: false,
+            channel_names_cache: BTreeMap::new(),
+            max_retries,
+            sleep_fn,
+        };
+        client.warm_channel_names_from_disk();
+        client
+    }
+
+    pub(super) fn channels_cache_path(&self, all: bool) -> PathBuf {
+        let scope = if all { "all" } else { "mine" };
+        self.cache_dir
+            .join(format!("channels-{scope}-{}.json", self.session.team_id))
+    }
+
+    fn users_cache_path(cache_dir: &Path, team_id: &str) -> PathBuf {
+        cache_dir.join(format!("users-{team_id}.json"))
+    }
+
+    fn load_user_cache(cache_dir: &Path, team_id: &str) -> CachedUsers {
+        fs::read_to_string(Self::users_cache_path(cache_dir, team_id))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn warm_channel_names_from_disk(&mut self) {
+        for all in [false, true] {
+            if let Ok(text) = fs::read_to_string(self.channels_cache_path(all))
+                && let Ok(cached) = serde_json::from_str::<CachedChannels>(&text)
+            {
+                for ch in cached.channels {
+                    self.channel_names_cache.insert(ch.id, ch.name);
+                }
+            }
+        }
+    }
+
+    pub fn flush_user_cache(&mut self) {
+        if !self.user_cache_dirty {
+            return;
+        }
+        let path = Self::users_cache_path(&self.cache_dir, &self.session.team_id);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let json = serde_json::to_string(&self.user_cache).expect("user cache is serializable");
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+            self.user_cache_dirty = false;
+        }
+    }
+
+    pub fn api(&mut self, method: &str, params: &[(&str, &str)]) -> Result<Value> {
+        let url = format!("{}/{method}", self.endpoints.api_base.trim_end_matches('/'));
+        let mut attempt = 0usize;
+        loop {
+            let resp = self
+                .http
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", self.session.token))
+                .header("Cookie", format!("d={}", self.session.cookie))
+                .form(params)
+                .send()
+                .map_err(|e| {
+                    SlackError::general(format!("Slack API '{method}' network error: {e}"))
+                })?;
+
+            let status = resp.status();
+            if status.as_u16() == 429 {
+                let retry = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(5);
+                if attempt < self.max_retries {
+                    (self.sleep_fn)(Duration::from_secs(retry));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(SlackError::rate_limited(retry));
+            }
+            if !status.is_success() {
+                return Err(SlackError::general(format!(
+                    "Slack API '{method}' returned HTTP {}",
+                    status.as_u16()
+                )));
+            }
+
+            let data: Value = resp.json().map_err(|e| {
+                SlackError::general(format!("Slack API '{method}' JSON decode error: {e}"))
+            })?;
+
+            if !data.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                let err = data
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown_error");
+                if err == "ratelimited" {
+                    if attempt < self.max_retries {
+                        (self.sleep_fn)(Duration::from_secs(5));
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(SlackError::rate_limited(5));
+                }
+                return match err {
+                    "invalid_auth" | "not_authed" | "token_revoked" | "token_expired"
+                    | "account_inactive" => Err(SlackError::auth(
+                        format!("Slack auth error: {err}"),
+                        Some("Reopen the Slack desktop app to refresh your session.".into()),
+                    )),
+                    "channel_not_found" | "thread_not_found" | "user_not_found"
+                    | "not_in_channel" | "file_not_found" => Err(SlackError::not_found(
+                        format!("Slack API '{method}': {err}"),
+                        None,
+                    )),
+                    _ => Err(SlackError::general(format!(
+                        "Slack API '{method}' error: {err}"
+                    ))),
+                };
+            }
+            return Ok(data);
+        }
+    }
+
+    pub fn edge_post(&mut self, path: &str, body: Value) -> Result<Value> {
+        let url = format!(
+            "{}/{}/{}",
+            self.endpoints.edge_base.trim_end_matches('/'),
+            self.session.team_id,
+            path.trim_start_matches('/')
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("Cookie", format!("d={}", self.session.cookie))
+            .json(&body)
+            .send()
+            .map_err(|e| {
+                SlackError::general(format!("Slack edge API '{path}' network error: {e}"))
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(SlackError::general(format!(
+                "Slack edge API '{path}' returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let data: Value = resp.json().map_err(|e| {
+            SlackError::general(format!("Slack edge API '{path}' JSON decode error: {e}"))
+        })?;
+        if !data.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            let err = data
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown_error");
+            return Err(SlackError::general(format!(
+                "Slack edge API '{path}' error: {err}"
+            )));
+        }
+        Ok(data)
+    }
+
+    pub fn permalink(&self, channel_id: &str, ts: &str) -> String {
+        let base = self.session.url.trim_end_matches('/');
+        format!("{base}/archives/{channel_id}/p{}", ts.replace('.', ""))
+    }
+}

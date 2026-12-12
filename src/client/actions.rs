@@ -1,0 +1,319 @@
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::Value;
+
+use super::{ActionResult, DownloadedFile, SendOpts, SendResult, SlackClient};
+use crate::error::{Result, SlackError};
+use crate::format::{is_text_mimetype, is_unfurling_enabled, markdown_to_blocks};
+
+impl SlackClient {
+    pub fn download_file(&mut self, file_id: &str, max_bytes: u64) -> Result<DownloadedFile> {
+        let info = self.api("files.info", &[("file", file_id)])?;
+        let file = info
+            .get("file")
+            .ok_or_else(|| SlackError::not_found(format!("file '{file_id}' not found"), None))?;
+        let size = file.get("size").and_then(Value::as_u64).unwrap_or(0);
+        if size > max_bytes {
+            return Err(SlackError::usage(
+                format!("file size {size} bytes exceeds limit of {max_bytes} bytes"),
+                Some("Increase --max-bytes to download larger files.".into()),
+            ));
+        }
+        let download_url = file
+            .get("url_private_download")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                file.get("url_private")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| {
+                SlackError::general(format!("file '{file_id}' has no downloadable URL"))
+            })?;
+
+        let resp = self
+            .http
+            .get(download_url)
+            .header("Authorization", format!("Bearer {}", self.session.token))
+            .header("Cookie", format!("d={}", self.session.cookie))
+            .send()
+            .map_err(|e| SlackError::general(format!("file download network error: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(SlackError::general(format!(
+                "file download returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let bytes = resp
+            .bytes()
+            .map_err(|e| SlackError::general(format!("file download read error: {e}")))?
+            .to_vec();
+
+        if bytes.len() as u64 > max_bytes {
+            return Err(SlackError::usage(
+                format!(
+                    "downloaded size {} bytes exceeds limit of {max_bytes} bytes",
+                    bytes.len()
+                ),
+                Some("Increase --max-bytes to download larger files.".into()),
+            ));
+        }
+
+        let filename = file
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(file_id)
+            .to_string();
+        let mimetype = file
+            .get("mimetype")
+            .and_then(Value::as_str)
+            .unwrap_or("application/octet-stream")
+            .to_string();
+
+        let (encoding, content) = if is_text_mimetype(&mimetype) {
+            (
+                "utf-8".to_string(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
+        } else {
+            ("base64".to_string(), BASE64.encode(&bytes))
+        };
+
+        Ok(DownloadedFile {
+            file_id: file_id.to_string(),
+            filename,
+            mimetype,
+            size: bytes.len(),
+            encoding,
+            content,
+            raw_bytes: bytes,
+        })
+    }
+
+    pub fn send_message(&mut self, opts: SendOpts<'_>) -> Result<SendResult> {
+        let text = opts.text.unwrap_or("").to_string();
+        let blocks: Option<Value> = if let Some(raw_blocks) = opts.blocks_json {
+            let parsed: Value = serde_json::from_str(raw_blocks).map_err(|e| {
+                SlackError::usage(
+                    format!("invalid --blocks JSON: {e}"),
+                    Some("Pass a valid Slack Block Kit JSON array.".into()),
+                )
+            })?;
+            if !parsed.is_array() {
+                return Err(SlackError::usage(
+                    "--blocks must be a JSON array",
+                    Some(
+                        "Example: '[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"hi\"}}]'"
+                            .into(),
+                    ),
+                ));
+            }
+            Some(parsed)
+        } else if text.trim().is_empty() {
+            return Err(SlackError::usage(
+                "message text or --blocks is required",
+                None,
+            ));
+        } else if opts.content_type == "markdown" {
+            Some(markdown_to_blocks(&text))
+        } else {
+            None
+        };
+
+        let (channel_id, channel_name) = self.resolve_channel(opts.channel)?;
+        let unfurl = is_unfurling_enabled(&text, opts.unfurl);
+
+        if opts.dry_run {
+            return Ok(SendResult {
+                dry_run: true,
+                channel_id,
+                channel_name,
+                ts: None,
+                thread_ts: opts.thread_ts.map(str::to_string),
+                unfurl,
+                marked_read: false,
+                text,
+                blocks,
+            });
+        }
+
+        self.policy.check_send(&channel_id, opts.confirmed)?;
+
+        let blocks_str = blocks.as_ref().map(|b| b.to_string());
+        let mrkdwn_str = if opts.content_type == "plain" {
+            "false"
+        } else {
+            "true"
+        };
+        let unfurl_str = if unfurl { "true" } else { "false" };
+
+        let mut params = vec![
+            ("channel", channel_id.as_str()),
+            ("text", text.as_str()),
+            ("mrkdwn", mrkdwn_str),
+            ("unfurl_links", unfurl_str),
+            ("unfurl_media", unfurl_str),
+        ];
+        if let Some(tts) = opts.thread_ts {
+            params.push(("thread_ts", tts));
+        }
+        if let Some(b) = blocks_str.as_deref() {
+            params.push(("blocks", b));
+        }
+
+        let res = self.api("chat.postMessage", &params)?;
+        let posted_ts = res.get("ts").and_then(Value::as_str).map(str::to_string);
+
+        let mut marked_read = false;
+        if opts.mark_read
+            && let Some(ts_val) = posted_ts.as_deref()
+        {
+            self.api(
+                "conversations.mark",
+                &[("channel", &channel_id), ("ts", ts_val)],
+            )?;
+            marked_read = true;
+        }
+
+        Ok(SendResult {
+            dry_run: false,
+            channel_id,
+            channel_name,
+            ts: posted_ts,
+            thread_ts: opts.thread_ts.map(str::to_string),
+            unfurl,
+            marked_read,
+            text,
+            blocks,
+        })
+    }
+
+    pub fn add_reaction(&mut self, channel: &str, ts: &str, emoji: &str) -> Result<ActionResult> {
+        let (channel_id, _) = self.resolve_channel(channel)?;
+        self.policy
+            .check_channel_write("add reaction", &channel_id)?;
+        let clean_emoji = emoji.trim().trim_matches(':');
+        if clean_emoji.is_empty() {
+            return Err(SlackError::usage("emoji name cannot be empty", None));
+        }
+        self.api(
+            "reactions.add",
+            &[
+                ("channel", &channel_id),
+                ("timestamp", ts),
+                ("name", clean_emoji),
+            ],
+        )?;
+        Ok(ActionResult {
+            ok: true,
+            message: format!("Added :{clean_emoji}: to {channel_id} @ {ts}"),
+            channel_id: Some(channel_id),
+            ts: Some(ts.to_string()),
+        })
+    }
+
+    pub fn remove_reaction(
+        &mut self,
+        channel: &str,
+        ts: &str,
+        emoji: &str,
+    ) -> Result<ActionResult> {
+        let (channel_id, _) = self.resolve_channel(channel)?;
+        self.policy
+            .check_channel_write("remove reaction", &channel_id)?;
+        let clean_emoji = emoji.trim().trim_matches(':');
+        if clean_emoji.is_empty() {
+            return Err(SlackError::usage("emoji name cannot be empty", None));
+        }
+        self.api(
+            "reactions.remove",
+            &[
+                ("channel", &channel_id),
+                ("timestamp", ts),
+                ("name", clean_emoji),
+            ],
+        )?;
+        Ok(ActionResult {
+            ok: true,
+            message: format!("Removed :{clean_emoji}: from {channel_id} @ {ts}"),
+            channel_id: Some(channel_id),
+            ts: Some(ts.to_string()),
+        })
+    }
+
+    pub fn mark_conversation(&mut self, channel: &str, ts: Option<&str>) -> Result<ActionResult> {
+        let (channel_id, _) = self.resolve_channel(channel)?;
+        self.policy
+            .check_channel_write("mark conversation as read", &channel_id)?;
+        let target_ts = match ts {
+            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+            _ => {
+                let hist = self.api(
+                    "conversations.history",
+                    &[("channel", &channel_id), ("limit", "1")],
+                )?;
+                let latest = hist
+                    .pointer("/messages/0/ts")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                match latest {
+                    Some(t) => t,
+                    None => {
+                        return Ok(ActionResult {
+                            ok: true,
+                            message: format!("No messages to mark as read in {channel_id}"),
+                            channel_id: Some(channel_id),
+                            ts: None,
+                        });
+                    }
+                }
+            }
+        };
+        self.api(
+            "conversations.mark",
+            &[("channel", &channel_id), ("ts", &target_ts)],
+        )?;
+        Ok(ActionResult {
+            ok: true,
+            message: format!("Marked {channel_id} as read up to {target_ts}"),
+            channel_id: Some(channel_id),
+            ts: Some(target_ts),
+        })
+    }
+
+    pub fn join_channel(&mut self, channel: &str) -> Result<ActionResult> {
+        let (channel_id, _) = self.resolve_channel(channel)?;
+        self.policy
+            .check_channel_write("join channel", &channel_id)?;
+        self.api("conversations.join", &[("channel", &channel_id)])?;
+        Ok(ActionResult {
+            ok: true,
+            message: format!("Joined {channel_id}"),
+            channel_id: Some(channel_id),
+            ts: None,
+        })
+    }
+
+    pub fn leave_channel(&mut self, channel: &str) -> Result<ActionResult> {
+        let (channel_id, _) = self.resolve_channel(channel)?;
+        self.policy
+            .check_channel_write("leave channel", &channel_id)?;
+        let res = self.api("conversations.leave", &[("channel", &channel_id)])?;
+        let not_in = res
+            .get("not_in_channel")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let msg = if not_in {
+            format!("Not a member of {channel_id}")
+        } else {
+            format!("Left {channel_id}")
+        };
+        Ok(ActionResult {
+            ok: true,
+            message: msg,
+            channel_id: Some(channel_id),
+            ts: None,
+        })
+    }
+}

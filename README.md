@@ -1,0 +1,183 @@
+# slack-cli
+
+A fast, agent-friendly local Slack CLI written in Rust. It uses your local macOS Slack desktop session (`xoxc-` token and Keychain-decrypted `d` cookie) so you do not need workspace admin approval or a custom Slack app.
+
+**Read-only by default.** Every mutating command is blocked unless explicitly enabled.
+
+## Features
+
+- **No bot token or admin approval needed:** Reads your signed-in macOS Slack desktop session locally.
+- **Agent-friendly by design:**
+  - `slack schema` outputs a machine-readable JSON schema of all commands, flags, safety rules, and exit codes.
+  - Emits JSON automatically when stdout is piped, and compact text on an interactive TTY (`--json` / `--text` to override).
+  - Structured `{ "code", "error", "hint" }` JSON errors on stderr with distinct exit codes.
+  - Includes an agent skill definition at `skills/slack/SKILL.md`.
+- **Defense-in-depth write safety:**
+  - Default mode blocks all writes with exit code `6`.
+  - `--allow-write` (or `SLACK_ALLOW_WRITE=1`) enables mutating commands.
+  - `--read-only` (or `SLACK_READ_ONLY=1` or `read_only = true` in config) hard-locks read-only mode and overrides `--allow-write`.
+  - `--allow-channels` (or `SLACK_ALLOWED_CHANNELS`) restricts writes with an allowlist (`C1,C2`) or denylist (`!C1,!C2`).
+  - `slack send` additionally requires `--yes` per invocation; `--dry-run` previews without posting.
+- **Configurable paths and defaults:** Managed via `~/.slack/slack.toml` (overridable with `SLACK_HOME` or `SLACK_CONFIG`).
+
+## How It Works
+
+```mermaid
+flowchart LR
+    CLI[slack CLI] --> Policy{Write Policy Gate}
+    Policy -->|read or allowed write| Session[Local Session Extractor]
+    Policy -->|blocked| Exit6[Exit 6: write_blocked]
+    Session --> LevelDB[Slack Desktop LevelDB: xoxc token]
+    Session --> Keychain[macOS Keychain + Cookies SQLite: d cookie]
+    Session --> API[Slack Web & Edge APIs]
+    API --> Cache[Local JSON Cache]
+    API --> Out[JSON when piped / Text on TTY]
+```
+
+## Requirements
+
+- macOS with the Slack desktop app installed and signed in.
+- Rust toolchain (edition 2024) to build from source.
+- Keychain access to `Slack Safe Storage` (via `/usr/bin/security`, standard on macOS).
+
+## Install
+
+```bash
+git clone https://github.com/dberkerdem/slack-cli.git
+cd slack-cli
+cargo build --release
+ln -sfn "$PWD/target/release/slack" ~/.local/bin/slack
+```
+
+Verify your local session and setup:
+
+```bash
+slack doctor
+slack whoami
+```
+
+## Configuration
+
+Generate a starter config file:
+
+```bash
+slack config init
+slack config show
+```
+
+Default config path is `~/.slack/slack.toml`. Relative paths in `[paths]` resolve against `SLACK_HOME` (default `~/.slack`), and `~/` resolves against `HOME`.
+
+```toml
+[paths]
+# cache_dir = "~/.cache/slack"
+# slack_data_dir = ""
+
+[defaults]
+# team = ""
+# channel_cache_ttl_secs = 900
+# user_cache_ttl_secs = 86400
+# max_file_bytes = 5242880
+# max_retries = 2
+# http_timeout_secs = 20
+# read_only = false
+# allow_channels = ""
+```
+
+### Environment Variables
+
+| Variable | Description |
+|---|---|
+| `SLACK_HOME` | Override config home directory (default `~/.slack`) |
+| `SLACK_CONFIG` | Override config file path directly |
+| `SLACK_CACHE_DIR` | Override cache directory |
+| `SLACK_READ_ONLY` | Hard-lock read-only mode (`1` / `true`) |
+| `SLACK_ALLOW_WRITE` | Enable mutating commands (`1` / `true`) |
+| `SLACK_ALLOWED_CHANNELS` | Write channel allowlist (`C1,C2`) or denylist (`!C1,!C2`) |
+| `SLACK_REPORT_FILE` | Optional JSON report path for `slack doctor` (also `--report-file`) |
+
+## Usage
+
+### Read Commands
+
+```bash
+# Session, config, schema, and health checks
+slack whoami
+slack doctor
+slack schema
+slack config init | show | path
+
+# Channels (joined by default; --all for workspace)
+slack channels --filter eng
+slack channels --all --dms --sort popularity --limit 50
+
+# History & threads (ID, #channel, @user, or Slack permalink)
+slack history #general --since 24h --limit 30
+slack history @alice --limit 7d --include-activity
+slack thread "https://acme.slack.com/archives/C01234567/p1733900000123456"
+slack thread #general 1733900000.123456 --limit 50
+
+# Search (supports filters, relative dates, pagination, or permalink lookup)
+slack search "release notes" --channel #general --after "7 days ago" --sort timestamp --limit 15
+slack search --from @alice --threads-only --on today
+
+# Unreads (prioritized: dm > group_dm > partner > internal; skips muted by default)
+slack unreads
+slack unreads --summary --mentions-only
+
+# Users, files, saved items, and usergroups
+slack user U01234567
+slack users "alice"
+slack users --all --limit 50
+slack download F01234567 --out /tmp/file.png
+slack saved list --filter saved --limit 20
+slack usergroups list --include-users
+slack usergroups me
+```
+
+### Write Commands (Opt-In)
+
+```bash
+# Preview a message safely (works even under --read-only)
+slack send #general "Deploy complete" --dry-run
+
+# Post a message (requires BOTH --allow-write and --yes)
+slack --allow-write send #general "Deploy complete" --yes
+slack --allow-write send #general "Thread reply" --thread-ts 1733900000.123456 --yes
+
+# Reactions, read cursor, and channel membership
+slack --allow-write react <permalink-or-channel> [ts] thumbsup
+slack --allow-write unreact <permalink-or-channel> [ts] thumbsup
+slack --allow-write mark #general [ts]
+slack --allow-write join #public-channel
+slack --allow-write leave #channel
+
+# Save for Later & Usergroups
+slack --allow-write saved update C01234567 1733900000.123456 --mark completed
+slack --allow-write saved clear-completed
+slack --allow-write usergroups create "On-call" --handle oncall
+slack --allow-write usergroups set-members S01234567 U01,U02
+```
+
+## Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | General, network, or Slack API error |
+| `2` | CLI usage or invalid argument |
+| `3` | Auth, local Slack app missing, or macOS Keychain error |
+| `4` | Rate limited (check `hint` for `retry_after`) |
+| `5` | Channel, thread, user, or workspace not found |
+| `6` | Write blocked by safety policy |
+
+## Development
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## License
+
+[MIT](LICENSE)

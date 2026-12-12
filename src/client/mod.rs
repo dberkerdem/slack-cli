@@ -398,6 +398,62 @@ mod tests {
         assert_eq!(removed, 3);
         assert!(dir.join("keep.txt").exists());
         assert!(!dir.join("users-T01.json").exists());
+        assert_eq!(clear_cache(&dir.join("nonexistent")).unwrap(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_user_cache_prunes_expired_entries() {
+        let dir = std::env::temp_dir().join(format!("slack-cache-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let session = SlackSession {
+            token: "xoxc-t".into(),
+            cookie: "xoxd-c".into(),
+            team_id: "T01".into(),
+            user_id: "U01".into(),
+            team: "Acme".into(),
+            user: "alice".into(),
+            url: "https://acme.slack.com/".into(),
+        };
+        let mut client = SlackClient::with_config(
+            session,
+            SlackEndpoints::production(),
+            WritePolicy::default(),
+            dir.clone(),
+            0,
+            Box::new(|_| {}),
+        );
+        let now = crate::format::now_unix_secs();
+        let make_user = |id: &str| UserInfo {
+            id: id.into(),
+            handle: id.into(),
+            display_name: id.into(),
+            real_name: id.into(),
+            email: String::new(),
+            title: String::new(),
+            is_bot: false,
+            deleted: false,
+            dm_channel_id: None,
+        };
+        client.user_cache.users.insert(
+            "U_OLD".into(),
+            CachedUserEntry {
+                fetched_at: 1,
+                user: make_user("U_OLD"),
+            },
+        );
+        client.user_cache.users.insert(
+            "U_FRESH".into(),
+            CachedUserEntry {
+                fetched_at: now,
+                user: make_user("U_FRESH"),
+            },
+        );
+        client.flush_user_cache();
+
+        let reloaded = SlackClient::load_user_cache(&dir, "T01");
+        assert!(!reloaded.users.contains_key("U_OLD"));
+        assert!(reloaded.users.contains_key("U_FRESH"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -997,3 +997,66 @@ pub fn is_text_mimetype(mimetype: &str) -> bool {
                 | "application/x-sh"
         )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_to_blocks_enforces_slack_block_kit_limits() {
+        // Header > 150 chars is truncated cleanly
+        let long_header = format!("# {}", "H".repeat(200));
+        let blocks = markdown_to_blocks(&long_header);
+        let arr = blocks.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0]["text"]["text"].as_str().unwrap().chars().count(),
+            150
+        );
+
+        // Single paragraph > 3000 chars is split into multiple <= 3000-char sections
+        let long_para = format!("{}\n{}", "a".repeat(2000), "b".repeat(2000));
+        let blocks = markdown_to_blocks(&long_para);
+        let arr = blocks.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert!(
+            arr.iter()
+                .all(|b| b["text"]["text"].as_str().unwrap().chars().count() <= 3000)
+        );
+
+        // Single unbroken line > 3000 chars is split on char boundaries
+        let huge_line = "x".repeat(6500);
+        let blocks = markdown_to_blocks(&huge_line);
+        let arr = blocks.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["text"]["text"].as_str().unwrap().len(), 3000);
+        assert_eq!(arr[1]["text"]["text"].as_str().unwrap().len(), 3000);
+        assert_eq!(arr[2]["text"]["text"].as_str().unwrap().len(), 500);
+
+        // Total blocks capped at 50
+        let many_blocks = (0..60)
+            .map(|i| format!("para {i}"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let blocks = markdown_to_blocks(&many_blocks);
+        assert_eq!(blocks.as_array().unwrap().len(), 50);
+    }
+
+    #[test]
+    fn parse_limit_duration_uses_rolling_24h_and_7d_windows() {
+        let now = 1_700_050_000u64;
+        match parse_limit_or_duration("1d", now).unwrap() {
+            HistoryLimit::Duration { oldest, latest } => {
+                assert_eq!(oldest, format!("{}.000000", now - 86_400));
+                assert_eq!(latest, format!("{now}.000000"));
+            }
+            other => panic!("expected Duration, got {other:?}"),
+        }
+        match parse_limit_or_duration("1w", now).unwrap() {
+            HistoryLimit::Duration { oldest, .. } => {
+                assert_eq!(oldest, format!("{}.000000", now - 7 * 86_400));
+            }
+            other => panic!("expected Duration, got {other:?}"),
+        }
+    }
+}

@@ -20,20 +20,6 @@ A fast, agent-friendly local Slack CLI written in Rust. It uses your local macOS
   - `slack send` additionally requires `--yes` per invocation; `--dry-run` previews without posting.
 - **Configurable paths and defaults:** Managed via `~/.slack/slack.toml` (overridable with `SLACK_HOME` or `SLACK_CONFIG`).
 
-## How It Works
-
-```mermaid
-flowchart LR
-    CLI[slack CLI] --> Policy{Write Policy Gate}
-    Policy -->|read or allowed write| Session[Local Session Extractor]
-    Policy -->|blocked| Exit6[Exit 6: write_blocked]
-    Session --> LevelDB[Slack Desktop LevelDB: xoxc token]
-    Session --> Keychain[macOS Keychain + Cookies SQLite: d cookie]
-    Session --> API[Slack Web & Edge APIs]
-    API --> Cache[Local JSON Cache]
-    API --> Out[JSON when piped / Text on TTY]
-```
-
 ## Requirements
 
 - macOS with the Slack desktop app installed and signed in.

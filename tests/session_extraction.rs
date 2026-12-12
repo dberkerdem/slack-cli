@@ -6,7 +6,6 @@ use std::path::Path;
 use aes::Aes128;
 use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use common::{MockSlackServer, TempDir};
-use hmac::Hmac;
 use rusqlite::Connection;
 use serde_json::json;
 use sha1::Sha1;
@@ -108,8 +107,7 @@ fn encrypt_chrome_cookie(
     password: &[u8],
     prefix: &[u8],
 ) -> Vec<u8> {
-    let mut key = [0u8; 16];
-    let _ = pbkdf2::pbkdf2::<Hmac<Sha1>>(password, b"saltysalt", 1003, &mut key);
+    let key = pbkdf2::pbkdf2_hmac_array::<Sha1, 16>(password, b"saltysalt", 1003);
     let mut plain = Vec::new();
     if schema_version >= 24 {
         plain.extend_from_slice(&Sha256::digest(host.as_bytes()));

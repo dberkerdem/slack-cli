@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use aes::Aes128;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
-use hmac::Hmac;
 use regex::bytes::Regex as BytesRegex;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
@@ -290,8 +289,7 @@ pub fn decrypt_cookie_with_password(
     schema_version: i64,
     password: &[u8],
 ) -> Result<String> {
-    let mut key = [0u8; 16];
-    let _ = pbkdf2::pbkdf2::<Hmac<Sha1>>(password, b"saltysalt", 1003, &mut key);
+    let key = pbkdf2::pbkdf2_hmac_array::<Sha1, 16>(password, b"saltysalt", 1003);
 
     let ciphertext = if encrypted.starts_with(b"v10") || encrypted.starts_with(b"v11") {
         &encrypted[3..]

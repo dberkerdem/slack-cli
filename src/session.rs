@@ -16,7 +16,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::error::{Result, SlackError};
+use crate::error::{ErrorKind, Result, SlackError};
 use crate::format::now_unix_secs;
 
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
@@ -69,6 +69,10 @@ pub struct SlackSession {
     pub team: String,
     pub user: String,
     pub url: String,
+    /// Set when another local token could not be checked (network error or
+    /// rate limit), so this may not be the only signed-in workspace.
+    #[serde(skip_serializing)]
+    pub unverified_error: Option<String>,
 }
 
 impl std::fmt::Debug for SlackSession {
@@ -81,6 +85,7 @@ impl std::fmt::Debug for SlackSession {
             .field("team", &self.team)
             .field("user", &self.user)
             .field("url", &self.url)
+            .field("unverified_error", &self.unverified_error)
             .finish()
     }
 }
@@ -443,8 +448,12 @@ pub fn discover_sessions_in_with_timeout(
                     .and_then(|v| v.as_str())
                     .unwrap_or("https://app.slack.com/")
                     .to_string(),
+                unverified_error: None,
             });
     }
+    let transient = last_rate_limit
+        .map(|retry| format!("auth.test rate limited (retry after {retry}s)"))
+        .or_else(|| last_network_err.clone());
     if sessions.is_empty() {
         if let Some(retry) = last_rate_limit {
             return Err(SlackError::rate_limited(retry));
@@ -459,24 +468,42 @@ pub fn discover_sessions_in_with_timeout(
             Some("Reopen Slack desktop app to refresh your session.".into()),
         ));
     }
-    Ok(sessions.into_values().collect())
+    Ok(sessions
+        .into_values()
+        .map(|mut s| {
+            s.unverified_error = transient.clone();
+            s
+        })
+        .collect())
 }
 
 pub fn select_session_from(
     sessions: Vec<SlackSession>,
     team_filter: Option<&str>,
 ) -> Result<SlackSession> {
+    let unverified = sessions.iter().find_map(|s| s.unverified_error.clone());
     if let Some(target) = team_filter {
         let target_lc = target.to_lowercase();
         sessions
             .into_iter()
             .find(|s| s.team_id.eq_ignore_ascii_case(target) || s.team.to_lowercase() == target_lc)
-            .ok_or_else(|| {
-                SlackError::not_found(
+            .ok_or_else(|| match &unverified {
+                Some(reason) => SlackError::general(format!(
+                    "Slack workspace '{target}' not found; some sessions could not be checked: {reason}"
+                )),
+                None => SlackError::not_found(
                     format!("Slack workspace '{target}' not found in local sessions"),
                     Some("Run 'slack whoami' to list signed-in workspaces.".into()),
-                )
+                ),
             })
+    } else if let Some(reason) = unverified {
+        Err(SlackError::new(
+            ErrorKind::General,
+            format!(
+                "could not check every local Slack session, so the workspace is ambiguous: {reason}"
+            ),
+            Some("Retry, or pass --team <team-id-or-name> to pick one.".into()),
+        ))
     } else if sessions.len() > 1 {
         let names: Vec<String> = sessions
             .iter()
@@ -539,6 +566,7 @@ mod tests {
             team: "acme".into(),
             user: "alice".into(),
             url: "https://acme.slack.com/".into(),
+            unverified_error: None,
         };
         let dbg = format!("{s:?}");
         assert!(!dbg.contains("xoxc-super-secret"));

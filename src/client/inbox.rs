@@ -35,6 +35,7 @@ impl SlackClient {
     }
 
     pub fn unreads(&mut self, opts: UnreadsOpts<'_>) -> Result<UnreadsResult> {
+        let types = parse_channel_types(opts.channel_types)?;
         let muted = if opts.include_muted {
             BTreeSet::new()
         } else {
@@ -116,7 +117,7 @@ impl SlackClient {
                     },
                 };
 
-                if opts.channel_types != "all" && opts.channel_types != channel_type {
+                if !types.iter().any(|t| *t == "all" || *t == channel_type) {
                     continue;
                 }
 
@@ -135,7 +136,8 @@ impl SlackClient {
                     channel_id: cid.to_string(),
                     channel_name,
                     channel_type,
-                    unread_count: mention_count,
+                    unread_count: 0,
+                    unread_count_capped: false,
                     mention_count,
                     last_read,
                     latest,
@@ -154,30 +156,35 @@ impl SlackClient {
         unread_channels.sort_by_key(|c| priority(&c.channel_type));
         unread_channels.truncate(opts.max_channels.max(1));
 
-        // Summary mode: backfill real unread count when client.counts reported has_unreads=true
-        // with mention_count=0. When include_messages=true, the fetch loop below already pulls
-        // conversations.history and sets unread_count, avoiding a redundant HTTP round-trip.
+        // Summary mode: count unread messages from one history page. client.counts only
+        // gives mentions, so without a page the count is a lower bound (marked capped).
+        // When include_messages=true, the fetch loop below sets the count instead.
         if !opts.include_messages {
+            const SUMMARY_PAGE: usize = 20;
             for uc in &mut unread_channels {
-                if uc.unread_count > 0 {
-                    continue;
-                }
-                if uc.last_read.is_empty() {
-                    uc.unread_count = 1;
-                    continue;
-                }
-                if let Ok(hist) = self.api(
-                    "conversations.history",
-                    &[
-                        ("channel", &uc.channel_id),
-                        ("oldest", &uc.last_read),
-                        ("limit", "20"),
-                        ("inclusive", "false"),
-                    ],
-                ) && let Some(arr) = hist.get("messages").and_then(Value::as_array)
-                    && !arr.is_empty()
-                {
-                    uc.unread_count = arr.len() as u64;
+                let page = if uc.last_read.is_empty() {
+                    None
+                } else {
+                    self.api(
+                        "conversations.history",
+                        &[
+                            ("channel", &uc.channel_id),
+                            ("oldest", &uc.last_read),
+                            ("limit", &SUMMARY_PAGE.to_string()),
+                            ("inclusive", "false"),
+                        ],
+                    )
+                    .ok()
+                };
+                match page.as_ref().and_then(|h| h.get("messages")?.as_array()) {
+                    Some(arr) => {
+                        uc.unread_count = count_content(arr);
+                        uc.unread_count_capped = arr.len() >= SUMMARY_PAGE;
+                    }
+                    None => {
+                        uc.unread_count = uc.mention_count.max(1);
+                        uc.unread_count_capped = true;
+                    }
                 }
             }
             self.flush_user_cache();
@@ -206,7 +213,8 @@ impl SlackClient {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            uc.unread_count = raw_msgs.len() as u64;
+            uc.unread_count = count_content(&raw_msgs);
+            uc.unread_count_capped = raw_msgs.len() >= opts.max_messages_per_channel.clamp(1, 200);
             for m in raw_msgs.iter().rev() {
                 if Self::is_activity_subtype(m) {
                     continue;
@@ -443,7 +451,8 @@ impl SlackClient {
         mark: Option<&str>,
         date_due: Option<i64>,
     ) -> Result<ActionResult> {
-        self.policy.check_write("update saved item")?;
+        self.policy
+            .check_channel_write("update saved item", item_id)?;
         if mark.is_none() && date_due.is_none() {
             return Err(SlackError::usage(
                 "at least one of --mark or --due must be provided",
@@ -477,4 +486,30 @@ impl SlackClient {
             ts: None,
         })
     }
+}
+
+fn count_content(msgs: &[Value]) -> u64 {
+    msgs.iter()
+        .filter(|m| !SlackClient::is_activity_subtype(m))
+        .count() as u64
+}
+
+const CHANNEL_TYPES: [&str; 5] = ["all", "dm", "group_dm", "partner", "internal"];
+
+fn parse_channel_types(raw: &str) -> Result<Vec<&str>> {
+    let types: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if types.is_empty() {
+        return Err(SlackError::usage("--types cannot be empty", None));
+    }
+    if let Some(bad) = types.iter().find(|t| !CHANNEL_TYPES.contains(t)) {
+        return Err(SlackError::usage(
+            format!("unknown channel type '{bad}'"),
+            Some(format!("Use one or more of: {}", CHANNEL_TYPES.join(", "))),
+        ));
+    }
+    Ok(types)
 }

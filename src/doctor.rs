@@ -51,6 +51,16 @@ impl DoctorReport {
     }
 }
 
+/// Report for when slack.toml cannot be loaded, so doctor still explains why.
+pub fn config_error_report(err: &crate::error::SlackError) -> DoctorReport {
+    DoctorReport::from_checks(vec![DoctorCheck {
+        name: "config".into(),
+        status: CheckStatus::Error,
+        detail: err.message.clone(),
+        hint: err.hint.clone(),
+    }])
+}
+
 pub fn run_doctor(
     cfg: &AppConfig,
     policy: &WritePolicy,
@@ -248,6 +258,7 @@ mod tests {
             team: "acme".into(),
             user: "alice".into(),
             url: "https://acme.slack.com/".into(),
+            unverified_error: None,
         };
 
         let report = run_doctor(
@@ -276,6 +287,7 @@ mod tests {
                 team: "acme".into(),
                 user: "alice".into(),
                 url: "https://acme.slack.com/".into(),
+                unverified_error: None,
             }]),
         );
         assert!(warn_rep.ok);

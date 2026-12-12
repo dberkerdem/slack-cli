@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use super::{CachedUserEntry, SlackClient, UserInfo};
-use crate::error::{Result, SlackError};
+use crate::error::{ErrorKind, Result, SlackError};
 use crate::format::now_unix_secs;
 
 impl SlackClient {
@@ -64,15 +64,25 @@ impl SlackClient {
         })
     }
 
+    /// Best-effort lookup for labels; use `try_lookup_user` when errors matter.
     pub fn lookup_user(&mut self, user_id: &str) -> Option<UserInfo> {
+        self.try_lookup_user(user_id).ok()
+    }
+
+    /// Keeps the API error kind (rate limit, auth, network) instead of mapping
+    /// every failure to "not found".
+    pub fn try_lookup_user(&mut self, user_id: &str) -> Result<UserInfo> {
         let now = now_unix_secs();
         if let Some(entry) = self.user_cache.users.get(user_id)
             && now.saturating_sub(entry.fetched_at) < self.user_cache_ttl_secs
         {
-            return Some(entry.user.clone());
+            return Ok(entry.user.clone());
         }
-        let res = self.api("users.info", &[("user", user_id)]).ok()?;
-        let info = Self::parse_user_value(res.get("user")?)?;
+        let res = self.api("users.info", &[("user", user_id)])?;
+        let info = res
+            .get("user")
+            .and_then(Self::parse_user_value)
+            .ok_or_else(|| SlackError::not_found(format!("user '{user_id}' not found"), None))?;
         self.user_cache.users.insert(
             user_id.to_string(),
             CachedUserEntry {
@@ -81,7 +91,7 @@ impl SlackClient {
             },
         );
         self.user_cache_dirty = true;
-        Some(info)
+        Ok(info)
     }
 
     pub fn resolve_user_label(&mut self, user_id: &str) -> String {
@@ -176,9 +186,11 @@ impl SlackClient {
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
 
         let mut matched = if looks_like_uid {
-            match self.lookup_user(q) {
-                Some(u) if !u.deleted => vec![u],
-                _ => Vec::new(),
+            match self.try_lookup_user(q) {
+                Ok(u) if !u.deleted => vec![u],
+                Ok(_) => Vec::new(),
+                Err(e) if e.code == ErrorKind::NotFound.exit_code() => Vec::new(),
+                Err(e) => return Err(e),
             }
         } else {
             let edge_body = json!({
@@ -200,7 +212,7 @@ impl SlackClient {
                     .unwrap_or_default(),
                 Err(_) => {
                     let ql = q.to_lowercase();
-                    let all = self.list_users(1000)?;
+                    let all = self.list_users(usize::MAX)?;
                     all.into_iter()
                         .filter(|u| {
                             u.handle.to_lowercase().contains(&ql)

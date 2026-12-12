@@ -310,6 +310,7 @@ pub fn sample_session() -> SlackSession {
         team: "acme".into(),
         user: "alice".into(),
         url: "https://acme.slack.com/".into(),
+        unverified_error: None,
     }
 }
 

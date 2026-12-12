@@ -102,21 +102,20 @@ pub fn parse_time_arg(input: &str, now_secs: u64) -> Result<String> {
         return Ok(s.to_string());
     }
     // Relative duration: e.g. 30m, 6h, 7d, 2w
-    if s.len() >= 2 {
-        let (num_part, unit) = s.split_at(s.len() - 1);
-        if let Ok(n) = num_part.parse::<u64>() {
-            let mult = match unit {
-                "s" => Some(1),
-                "m" => Some(60),
-                "h" => Some(3600),
-                "d" => Some(86_400),
-                "w" => Some(7 * 86_400),
-                _ => None,
-            };
-            if let Some(m) = mult {
-                let target = now_secs.saturating_sub(n.saturating_mul(m));
-                return Ok(format!("{target}.000000"));
-            }
+    if let Some((num_part, unit)) = split_unit(s)
+        && let Ok(n) = num_part.parse::<u64>()
+    {
+        let mult = match unit {
+            "s" => Some(1),
+            "m" => Some(60),
+            "h" => Some(3600),
+            "d" => Some(86_400),
+            "w" => Some(7 * 86_400),
+            _ => None,
+        };
+        if let Some(m) = mult {
+            let target = now_secs.saturating_sub(n.saturating_mul(m));
+            return Ok(format!("{target}.000000"));
         }
     }
     // YYYY-MM-DD (UTC midnight)
@@ -141,6 +140,12 @@ pub fn parse_time_arg(input: &str, now_secs: u64) -> Result<String> {
     ))
 }
 
+/// Splits "30m" into ("30", "m") on a char boundary; None for one-char input.
+fn split_unit(s: &str) -> Option<(&str, &str)> {
+    let (idx, _) = s.char_indices().last()?;
+    (idx > 0).then(|| s.split_at(idx))
+}
+
 /// Parse history/thread `--limit` which accepts either a numeric message count ("50")
 /// or a time expression ("1d", "1w", "30d", "1m") matching slack-mcp-server.
 pub fn parse_limit_or_duration(input: &str, now_secs: u64) -> Result<HistoryLimit> {
@@ -157,36 +162,34 @@ pub fn parse_limit_or_duration(input: &str, now_secs: u64) -> Result<HistoryLimi
         }
         return Ok(HistoryLimit::Count(n.clamp(1, 200)));
     }
-    if s.len() >= 2 {
-        let (num_part, unit) = s.split_at(s.len() - 1);
-        if let Ok(n) = num_part.parse::<i64>()
-            && n > 0
-        {
-            let oldest_secs = match unit {
-                "d" => Some(
-                    (now_secs as i64)
-                        .saturating_sub(n.saturating_mul(86_400))
-                        .max(0),
-                ),
-                "w" => Some(
-                    (now_secs as i64)
-                        .saturating_sub(n.saturating_mul(7 * 86_400))
-                        .max(0),
-                ),
-                "m" => {
-                    let days_now = (now_secs as i64).div_euclid(86_400);
-                    let (y, m, d) = civil_from_days(days_now);
-                    let (oy, om, od) = subtract_months(y, m, d, n);
-                    Some((days_from_civil(oy, om, od) * 86_400).max(0))
-                }
-                _ => None,
-            };
-            if let Some(oldest_secs) = oldest_secs {
-                return Ok(HistoryLimit::Duration {
-                    oldest: format!("{oldest_secs}.000000"),
-                    latest: format!("{now_secs}.000000"),
-                });
+    if let Some((num_part, unit)) = split_unit(s)
+        && let Ok(n) = num_part.parse::<i64>()
+        && n > 0
+    {
+        let oldest_secs = match unit {
+            "d" => Some(
+                (now_secs as i64)
+                    .saturating_sub(n.saturating_mul(86_400))
+                    .max(0),
+            ),
+            "w" => Some(
+                (now_secs as i64)
+                    .saturating_sub(n.saturating_mul(7 * 86_400))
+                    .max(0),
+            ),
+            "m" => {
+                let days_now = (now_secs as i64).div_euclid(86_400);
+                let (y, m, d) = civil_from_days(days_now);
+                let (oy, om, od) = subtract_months(y, m, d, n);
+                Some((days_from_civil(oy, om, od) * 86_400).max(0))
             }
+            _ => None,
+        };
+        if let Some(oldest_secs) = oldest_secs {
+            return Ok(HistoryLimit::Duration {
+                oldest: format!("{oldest_secs}.000000"),
+                latest: format!("{now_secs}.000000"),
+            });
         }
     }
     Err(SlackError::usage(
@@ -562,9 +565,10 @@ where
     });
 
     step4
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
+        // Last, so "&amp;lt;" decodes once to "&lt;", not twice to "<".
+        .replace("&amp;", "&")
 }
 
 /// Extract readable text from Slack Block Kit JSON (`header`, `section`, `rich_text`, `context`).
@@ -908,55 +912,75 @@ fn split_chunks(s: &str, max_chars: usize) -> Vec<String> {
 }
 
 /// Convert simple markdown text into Slack Block Kit section/header/divider blocks,
-/// respecting Slack's block count (50), section text (3000 chars), and header (150 chars) limits.
-pub fn markdown_to_blocks(md: &str) -> Value {
+/// respecting Slack's section text (3000 chars) and header (150 chars) limits.
+/// Fenced code blocks are kept verbatim. Errors instead of dropping content when
+/// the message needs more than Slack's 50 blocks.
+pub fn markdown_to_blocks(md: &str) -> Result<Value> {
     let mut blocks = Vec::new();
-    let mut para = Vec::new();
+    let mut para: Vec<&str> = Vec::new();
+    let mut fence: Option<Vec<&str>> = None;
 
-    let flush = |para: &mut Vec<String>, blocks: &mut Vec<Value>| {
+    let section =
+        |text: String| json!({ "type": "section", "text": { "type": "mrkdwn", "text": text } });
+    let flush = |para: &mut Vec<&str>, blocks: &mut Vec<Value>| {
         if !para.is_empty() {
-            let text = para.join("\n");
-            for chunk in split_chunks(&text, SLACK_MAX_SECTION_TEXT_CHARS) {
-                if blocks.len() >= SLACK_MAX_BLOCKS {
-                    break;
-                }
-                blocks.push(json!({
-                    "type": "section",
-                    "text": { "type": "mrkdwn", "text": chunk }
-                }));
+            for chunk in split_chunks(&para.join("\n"), SLACK_MAX_SECTION_TEXT_CHARS) {
+                blocks.push(section(chunk));
             }
             para.clear();
         }
     };
+    // Each chunk of a long fence is re-wrapped so every section renders as code.
+    let flush_fence = |lines: &[&str], blocks: &mut Vec<Value>| {
+        let wrap = "```\n\n```".chars().count();
+        for chunk in split_chunks(&lines.join("\n"), SLACK_MAX_SECTION_TEXT_CHARS - wrap) {
+            blocks.push(section(format!("```\n{chunk}\n```")));
+        }
+    };
 
     for line in md.lines() {
-        if blocks.len() >= SLACK_MAX_BLOCKS {
-            break;
-        }
         let trimmed = line.trim();
-        if trimmed == "---" || trimmed == "***" {
-            flush(&mut para, &mut blocks);
-            if blocks.len() < SLACK_MAX_BLOCKS {
-                blocks.push(json!({ "type": "divider" }));
+        if let Some(lines) = fence.as_mut() {
+            if trimmed.starts_with("```") {
+                flush_fence(lines, &mut blocks);
+                fence = None;
+            } else {
+                lines.push(line);
             }
+        } else if trimmed.starts_with("```") {
+            flush(&mut para, &mut blocks);
+            fence = Some(Vec::new());
+        } else if trimmed == "---" || trimmed == "***" {
+            flush(&mut para, &mut blocks);
+            blocks.push(json!({ "type": "divider" }));
         } else if let Some(rest) = trimmed.strip_prefix("# ") {
             flush(&mut para, &mut blocks);
-            if blocks.len() < SLACK_MAX_BLOCKS {
-                let header = truncate_chars(rest.trim(), SLACK_MAX_HEADER_TEXT_CHARS);
-                blocks.push(json!({
-                    "type": "header",
-                    "text": { "type": "plain_text", "text": header }
-                }));
-            }
+            let header = truncate_chars(rest.trim(), SLACK_MAX_HEADER_TEXT_CHARS);
+            blocks.push(json!({
+                "type": "header",
+                "text": { "type": "plain_text", "text": header }
+            }));
         } else if trimmed.is_empty() {
             flush(&mut para, &mut blocks);
         } else {
-            para.push(line.to_string());
+            para.push(line);
         }
     }
+    // An unclosed fence still renders as code up to the end of the message.
+    if let Some(lines) = fence {
+        flush_fence(&lines, &mut blocks);
+    }
     flush(&mut para, &mut blocks);
-    blocks.truncate(SLACK_MAX_BLOCKS);
-    Value::Array(blocks)
+    if blocks.len() > SLACK_MAX_BLOCKS {
+        return Err(SlackError::usage(
+            format!(
+                "message needs {} blocks; Slack allows at most {SLACK_MAX_BLOCKS}",
+                blocks.len()
+            ),
+            Some("Shorten the message, send it in parts, or use --content-type plain.".into()),
+        ));
+    }
+    Ok(Value::Array(blocks))
 }
 
 pub fn encode_cursor(prefix: &str, value: usize) -> String {
@@ -1006,7 +1030,7 @@ mod tests {
     fn markdown_to_blocks_enforces_slack_block_kit_limits() {
         // Header > 150 chars is truncated cleanly
         let long_header = format!("# {}", "H".repeat(200));
-        let blocks = markdown_to_blocks(&long_header);
+        let blocks = markdown_to_blocks(&long_header).unwrap();
         let arr = blocks.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(
@@ -1016,7 +1040,7 @@ mod tests {
 
         // Single paragraph > 3000 chars is split into multiple <= 3000-char sections
         let long_para = format!("{}\n{}", "a".repeat(2000), "b".repeat(2000));
-        let blocks = markdown_to_blocks(&long_para);
+        let blocks = markdown_to_blocks(&long_para).unwrap();
         let arr = blocks.as_array().unwrap();
         assert_eq!(arr.len(), 2);
         assert!(
@@ -1026,20 +1050,29 @@ mod tests {
 
         // Single unbroken line > 3000 chars is split on char boundaries
         let huge_line = "x".repeat(6500);
-        let blocks = markdown_to_blocks(&huge_line);
+        let blocks = markdown_to_blocks(&huge_line).unwrap();
         let arr = blocks.as_array().unwrap();
         assert_eq!(arr.len(), 3);
         assert_eq!(arr[0]["text"]["text"].as_str().unwrap().len(), 3000);
         assert_eq!(arr[1]["text"]["text"].as_str().unwrap().len(), 3000);
         assert_eq!(arr[2]["text"]["text"].as_str().unwrap().len(), 500);
 
-        // Total blocks capped at 50
-        let many_blocks = (0..60)
-            .map(|i| format!("para {i}"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let blocks = markdown_to_blocks(&many_blocks);
-        assert_eq!(blocks.as_array().unwrap().len(), 50);
+        // More than 50 blocks is an error, never a silent cut
+        let para = |n: usize| {
+            (0..n)
+                .map(|i| format!("para {i}"))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        assert_eq!(
+            markdown_to_blocks(&para(50))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            50
+        );
+        assert_eq!(markdown_to_blocks(&para(51)).unwrap_err().code, 2);
     }
 
     #[test]

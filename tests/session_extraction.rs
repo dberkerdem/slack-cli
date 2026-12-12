@@ -300,6 +300,7 @@ fn discover_and_select_sessions_end_to_end() {
     let tok_invalid = "xoxc-111111111111-222222222222-333333333333-invalid002";
     let tok_missing_team = "xoxc-111111111111-222222222222-333333333333-noteam0003";
     let tok_missing_user = "xoxc-111111111111-222222222222-333333333333-nouser0004";
+    let tok_rate_limited = "xoxc-111111111111-222222222222-333333333333-ratelimit5";
 
     server.on_api("auth.test", move |req| {
         let auth = req
@@ -320,6 +321,8 @@ fn discover_and_select_sessions_end_to_end() {
             json!({"ok": true, "user_id": "U01"})
         } else if auth.contains(tok_missing_user) {
             json!({"ok": true, "team_id": "T01"})
+        } else if auth.contains(tok_rate_limited) {
+            json!({"ok": false, "error": "ratelimited"})
         } else {
             json!({"ok": false, "error": "invalid_auth"})
         }
@@ -381,6 +384,46 @@ fn discover_and_select_sessions_end_to_end() {
     )
     .unwrap();
     assert_eq!(sessions2[0].cookie, "xoxd-plain");
+    assert_eq!(sessions2[0].unverified_error, None);
+
+    // A rate-limited second token may be another workspace: the found session
+    // is marked so selection without --team refuses to guess.
+    fs::write(
+        ldb_dir.join("000001.log"),
+        format!("{tok_valid} {tok_rate_limited}"),
+    )
+    .unwrap();
+    let partial = discover_sessions_in(
+        &slack_root,
+        &format!("{}/api", server.base_url),
+        &ok_kc,
+        1_700_000_000,
+    )
+    .unwrap();
+    assert_eq!(partial.len(), 1);
+    assert!(
+        partial[0]
+            .unverified_error
+            .as_deref()
+            .unwrap()
+            .contains("rate limited")
+    );
+    let err = select_session_from(partial.clone(), None).unwrap_err();
+    assert_eq!(err.code, 1);
+    assert!(err.hint.unwrap().contains("--team"));
+    assert_eq!(
+        select_session_from(partial.clone(), Some("acme"))
+            .unwrap()
+            .team_id,
+        "T01ACME"
+    );
+    // The unchecked token may be the requested team: not a plain "not found".
+    assert_eq!(
+        select_session_from(partial, Some("other"))
+            .unwrap_err()
+            .code,
+        1
+    );
 
     // Unreachable endpoint reports network error (code 1), not auth error (code 3).
     assert_eq!(
@@ -399,6 +442,7 @@ fn discover_and_select_sessions_end_to_end() {
         team: "Alpha".into(),
         user: "u1".into(),
         url: "https://a.slack.com/".into(),
+        unverified_error: None,
     };
     let s2 = SlackSession {
         token: "t2".into(),
@@ -408,6 +452,7 @@ fn discover_and_select_sessions_end_to_end() {
         team: "Beta".into(),
         user: "u2".into(),
         url: "https://b.slack.com/".into(),
+        unverified_error: None,
     };
     assert_eq!(
         select_session_from(vec![s1.clone()], None).unwrap().team_id,
@@ -524,7 +569,15 @@ fn discover_and_select_sessions_end_to_end() {
     // Exercise production discover_sessions() & LiveClientFactory::discover_sessions safely via
     // isolated HOME subprocesses (zero access to real user Slack data, Keychain, or network).
     let bin = env!("CARGO_BIN_EXE_slack");
-    let no_home = std::process::Command::new(bin)
+    // Clear the caller's SLACK_* settings so the subprocesses see only this test's HOME.
+    let isolated = || {
+        let mut cmd = std::process::Command::new(bin);
+        for var in ["SLACK_HOME", "SLACK_CONFIG", "SLACK_CACHE_DIR"] {
+            cmd.env_remove(var);
+        }
+        cmd
+    };
+    let no_home = isolated()
         .arg("whoami")
         .env_remove("HOME")
         .output()
@@ -533,7 +586,7 @@ fn discover_and_select_sessions_end_to_end() {
 
     let empty_home = tmp.path.join("empty_home");
     fs::create_dir_all(&empty_home).unwrap();
-    let no_slack_dir = std::process::Command::new(bin)
+    let no_slack_dir = isolated()
         .arg("whoami")
         .env("HOME", &empty_home)
         .output()
@@ -542,7 +595,7 @@ fn discover_and_select_sessions_end_to_end() {
 
     let fake_home = tmp.path.join("fake_home");
     fs::create_dir_all(fake_home.join("Library/Application Support/Slack")).unwrap();
-    let no_tokens = std::process::Command::new(bin)
+    let no_tokens = isolated()
         .arg("whoami")
         .env("HOME", &fake_home)
         .output()

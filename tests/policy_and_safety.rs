@@ -3,7 +3,7 @@ mod common;
 use common::{MockSlackServer, TempDir, TestFactory};
 use serde_json::{Value, json};
 use slack::cli::run_cli;
-use slack::policy::{WritePolicy, is_truthy};
+use slack::policy::{WritePolicy, is_truthy, validate_channel_rule};
 
 fn run_args(factory: &TestFactory, args: &[&str]) -> (u8, String, String) {
     let mut out = Vec::new();
@@ -278,4 +278,117 @@ fn send_requires_yes_even_with_allow_write_and_supports_safe_dry_run() {
     assert_eq!(code, 6);
     assert!(err.contains("blocked by channel policy"));
     assert!(server.recorded().is_empty());
+}
+
+#[test]
+fn channel_rules_reject_items_that_would_match_nothing() {
+    for ok in [
+        "true",
+        "1",
+        "C01A",
+        "C01A,C02B",
+        "!C01A,!D02B",
+        " , ",
+        "G01PRIV",
+    ] {
+        assert!(validate_channel_rule(ok).is_ok(), "rule={ok}");
+    }
+    for bad in [
+        "!#general",
+        "!general",
+        "!c01gen",
+        "#general",
+        "C01A,!C02B",
+        "!C01A,C02B",
+        "C",
+    ] {
+        assert_eq!(
+            validate_channel_rule(bad).unwrap_err().code,
+            2,
+            "rule={bad}"
+        );
+    }
+
+    // A bad rule stops the command before any API call.
+    let server = MockSlackServer::start();
+    let tmp = TempDir::new("bad-rule");
+    let factory = TestFactory::new(&server, tmp.path.clone());
+    let (code, _, err) = run_args(
+        &factory,
+        &[
+            "slack",
+            "--allow-write",
+            "--allow-channels",
+            "!#general",
+            "send",
+            "C01TEST01",
+            "hi",
+            "--yes",
+        ],
+    );
+    assert_eq!(code, 2);
+    assert!(err.contains("not a channel ID"), "stderr={err}");
+    assert!(server.recorded().is_empty());
+}
+
+#[test]
+fn saved_update_and_usergroup_channels_respect_allowlist() {
+    let server = MockSlackServer::start();
+    server.set_api("saved.update", json!({"ok": true}));
+    server.set_api(
+        "usergroups.update",
+        json!({"ok": true, "usergroup": {"id": "S01", "name": "g", "handle": "g"}}),
+    );
+    server.set_api(
+        "usergroups.create",
+        json!({"ok": true, "usergroup": {"id": "S02", "name": "g", "handle": "g"}}),
+    );
+    let tmp = TempDir::new("allowlist-writes");
+    let factory = TestFactory::new(&server, tmp.path.clone());
+    let base = ["slack", "--allow-write", "--allow-channels", "C01ONLY01"];
+    let run = |rest: &[&str]| {
+        let args: Vec<&str> = base.iter().chain(rest).copied().collect();
+        run_args(&factory, &args)
+    };
+
+    let blocked: [&[&str]; 3] = [
+        &[
+            "saved",
+            "update",
+            "C01OTHER1",
+            "1733900000.123456",
+            "--mark",
+            "completed",
+        ],
+        &[
+            "usergroups",
+            "update",
+            "S01",
+            "--channels",
+            "C01ONLY01,C01OTHER1",
+        ],
+        &["usergroups", "create", "g", "--channels", "C01OTHER1"],
+    ];
+    for rest in blocked {
+        let (code, _, err) = run(rest);
+        assert_eq!(code, 6, "args={rest:?} stderr={err}");
+    }
+    assert!(server.recorded().is_empty());
+
+    let allowed: [&[&str]; 3] = [
+        &[
+            "saved",
+            "update",
+            "C01ONLY01",
+            "1733900000.123456",
+            "--mark",
+            "completed",
+        ],
+        &["usergroups", "update", "S01", "--channels", "C01ONLY01"],
+        &["usergroups", "create", "g", "--channels", " C01ONLY01 , "],
+    ];
+    for rest in allowed {
+        let (code, _, err) = run(rest);
+        assert_eq!(code, 0, "args={rest:?} stderr={err}");
+    }
 }

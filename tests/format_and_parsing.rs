@@ -502,7 +502,7 @@ fn slack_text_blocks_attachments_email_markdown_and_mimetypes() {
     ]);
     assert_eq!(extract_blocks_text(&sparse_blocks), "");
 
-    let md = markdown_to_blocks("# Heading\n\nLine 1\nLine 2\n---\nAfter");
+    let md = markdown_to_blocks("# Heading\n\nLine 1\nLine 2\n---\nAfter").unwrap();
     let arr = md.as_array().unwrap();
     assert_eq!(arr[0]["type"], "header");
     assert_eq!(arr[1]["type"], "section");
@@ -517,4 +517,61 @@ fn slack_text_blocks_attachments_email_markdown_and_mimetypes() {
 
     let e = SlackError::general("boom");
     assert_eq!(format!("{e}"), "boom");
+}
+
+#[test]
+fn time_and_limit_with_non_ascii_unit_are_usage_errors_not_panics() {
+    for input in ["7д", "1ä", "5–", "ä"] {
+        assert_eq!(
+            parse_time_arg(input, 1_700_000_000).unwrap_err().code,
+            2,
+            "since={input}"
+        );
+        assert_eq!(
+            parse_limit_or_duration(input, 1_700_000_000)
+                .unwrap_err()
+                .code,
+            2,
+            "limit={input}"
+        );
+    }
+    assert!(parse_time_arg("30m", 1_700_000_000).is_ok());
+}
+
+#[test]
+fn markdown_fences_stay_verbatim_in_one_section() {
+    let md = "Intro\n```bash\n# install\nmake\n\n---\nmake test\n```\nAfter";
+    let blocks = markdown_to_blocks(md).unwrap();
+    let arr = blocks.as_array().unwrap();
+    assert_eq!(arr.len(), 3, "{blocks:#}");
+    assert!(arr.iter().all(|b| b["type"] == "section"));
+    assert_eq!(
+        arr[1]["text"]["text"],
+        "```\n# install\nmake\n\n---\nmake test\n```"
+    );
+
+    // A long fence is split, and every chunk is wrapped so it renders as code.
+    let long = format!("```\n{}\n{}\n```", "a".repeat(2500), "b".repeat(2500));
+    let arr = markdown_to_blocks(&long).unwrap();
+    let arr = arr.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    for b in arr {
+        let t = b["text"]["text"].as_str().unwrap();
+        assert!(t.starts_with("```\n") && t.ends_with("\n```"));
+        assert!(t.chars().count() <= 3000);
+    }
+
+    // An unclosed fence runs to the end of the message.
+    let arr = markdown_to_blocks("```\n# not a header").unwrap();
+    assert_eq!(arr[0]["text"]["text"], "```\n# not a header\n```");
+}
+
+#[test]
+fn escaped_entities_decode_once() {
+    let out = clean_slack_text(
+        "use &amp;lt;br&amp;gt; &amp;amp; &lt;b&gt;",
+        |u| u.to_string(),
+        |_| None,
+    );
+    assert_eq!(out, "use &lt;br&gt; &amp; <b>");
 }

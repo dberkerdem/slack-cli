@@ -12,7 +12,7 @@ use crate::client::{
     ThreadOpts, UnreadsOpts,
 };
 use crate::config::AppConfig;
-use crate::doctor::{self, CheckStatus};
+use crate::doctor::{self, CheckStatus, DoctorReport};
 use crate::error::{Result, SlackError};
 use crate::format::{now_unix_secs, parse_permalink, parse_time_arg};
 use crate::policy::WritePolicy;
@@ -142,10 +142,10 @@ pub enum Commands {
     History {
         /// Channel ID (C.../G.../D...), #channel-name, channel-name, or @username
         channel: String,
-        /// Only messages after this time (Slack ts, 30m, 6h, 7d, or YYYY-MM-DD)
+        /// Only messages after this time (Slack ts, 30m, 6h, 7d, or YYYY-MM-DD at 00:00 UTC)
         #[arg(long)]
         since: Option<String>,
-        /// Only messages before this time (Slack ts, 30m, 6h, 7d, or YYYY-MM-DD)
+        /// Only messages before this time (Slack ts, 30m, 6h, 7d, or YYYY-MM-DD at 00:00 UTC)
         #[arg(long)]
         until: Option<String>,
         /// Max messages (1-200) or duration window (1d, 7d, 1w, 1m)
@@ -204,16 +204,16 @@ pub enum Commands {
         /// Filter messages from a specific user
         #[arg(long)]
         from: Option<String>,
-        /// Filter messages before date (YYYY-MM-DD, yesterday, '3 days ago', etc.)
+        /// Filter messages before date (YYYY-MM-DD, yesterday, '3 days ago', etc.; days are UTC)
         #[arg(long)]
         before: Option<String>,
-        /// Filter messages after date
+        /// Filter messages after date (UTC day)
         #[arg(long)]
         after: Option<String>,
-        /// Filter messages on exact date
+        /// Filter messages on exact date (UTC day)
         #[arg(long)]
         on: Option<String>,
-        /// Filter messages during period
+        /// Filter messages during period (UTC days)
         #[arg(long)]
         during: Option<String>,
         /// Only include thread messages
@@ -238,7 +238,7 @@ pub enum Commands {
         /// Return channel summary only without fetching message bodies
         #[arg(long)]
         summary: bool,
-        /// Filter by type: all, dm, group_dm, partner, internal
+        /// Filter by type, comma-separated: all, dm, group_dm, partner, internal
         #[arg(long, default_value = "all")]
         types: String,
         /// Max unread channels to inspect
@@ -638,13 +638,7 @@ pub fn execute_with_config(
     };
 
     match &cli.command {
-        Commands::Schema => {
-            let _ = writeln!(
-                out,
-                "{}",
-                serde_json::to_string_pretty(&schema_json()).unwrap()
-            );
-        }
+        Commands::Schema => print_schema(out),
         Commands::Cache { action } => match action {
             CacheCommands::Clear => {
                 let removed = crate::client::clear_cache(&cfg.paths.cache_dir)?;
@@ -746,32 +740,7 @@ pub fn execute_with_config(
                 &MACOS_SLACK_KEYCHAIN,
                 sessions_res,
             );
-            if json_mode {
-                let _ = writeln!(out, "{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
-                for c in &report.checks {
-                    let tag = match c.status {
-                        CheckStatus::Ok => "OK   ",
-                        CheckStatus::Warn => "WARN ",
-                        CheckStatus::Error => "ERROR",
-                    };
-                    let _ = writeln!(out, "{tag}  {:<16} {}", c.name, c.detail);
-                    if let Some(hint) = &c.hint {
-                        let _ = writeln!(out, "       hint: {hint}");
-                    }
-                }
-                let _ = writeln!(
-                    out,
-                    "summary: {} error(s), {} warning(s)",
-                    report.error_count, report.warn_count
-                );
-            }
-            if !report.ok {
-                return Err(SlackError::general(format!(
-                    "doctor found {} error(s)",
-                    report.error_count
-                )));
-            }
+            print_doctor_report(&report, json_mode, out)?;
         }
         Commands::Whoami => {
             let sessions = factory.discover_sessions_with_config(cfg)?;
@@ -1002,11 +971,12 @@ pub fn execute_with_config(
                 for uc in &res.unread_channels {
                     let _ = writeln!(
                         out,
-                        "{}  {}  [{}]  unread={} mentions={}",
+                        "{}  {}  [{}]  unread={}{} mentions={}",
                         uc.channel_id,
                         uc.channel_name,
                         uc.channel_type,
                         uc.unread_count,
+                        if uc.unread_count_capped { "+" } else { "" },
                         uc.mention_count
                     );
                 }
@@ -1014,9 +984,7 @@ pub fn execute_with_config(
         }
         Commands::User { id } => {
             let mut client = make_client()?;
-            let user = client
-                .lookup_user(id)
-                .ok_or_else(|| SlackError::not_found(format!("user '{id}' not found"), None))?;
+            let user = client.try_lookup_user(id)?;
             client.flush_user_cache();
             if json_mode {
                 let _ = writeln!(out, "{}", serde_json::to_string_pretty(&user).unwrap());
@@ -1367,6 +1335,44 @@ pub fn execute_with_config(
     Ok(())
 }
 
+fn print_doctor_report(report: &DoctorReport, json_mode: bool, out: &mut dyn Write) -> Result<()> {
+    if json_mode {
+        let _ = writeln!(out, "{}", serde_json::to_string_pretty(report).unwrap());
+    } else {
+        for c in &report.checks {
+            let tag = match c.status {
+                CheckStatus::Ok => "OK   ",
+                CheckStatus::Warn => "WARN ",
+                CheckStatus::Error => "ERROR",
+            };
+            let _ = writeln!(out, "{tag}  {:<16} {}", c.name, c.detail);
+            if let Some(hint) = &c.hint {
+                let _ = writeln!(out, "       hint: {hint}");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "summary: {} error(s), {} warning(s)",
+            report.error_count, report.warn_count
+        );
+    }
+    if !report.ok {
+        return Err(SlackError::general(format!(
+            "doctor found {} error(s)",
+            report.error_count
+        )));
+    }
+    Ok(())
+}
+
+fn print_schema(out: &mut dyn Write) {
+    let _ = writeln!(
+        out,
+        "{}",
+        serde_json::to_string_pretty(&schema_json()).unwrap()
+    );
+}
+
 pub fn run_cli(
     args: Vec<OsString>,
     stdout_is_tty: bool,
@@ -1386,9 +1392,19 @@ pub fn run_cli(
         }
     };
     let json_mode = use_json(&cli, stdout_is_tty);
+    // schema and doctor must work with a broken slack.toml: schema needs no
+    // config, and doctor reports the config error as a failed check.
+    if matches!(cli.command, Commands::Schema) {
+        print_schema(out);
+        return 0;
+    }
     let cfg = match AppConfig::load() {
         Ok(c) => c,
         Err(err) => {
+            if matches!(cli.command, Commands::Doctor) {
+                // The report always fails here; the config error below is the exit reason.
+                let _ = print_doctor_report(&doctor::config_error_report(&err), json_mode, out);
+            }
             render_error(&err, json_mode, err_out);
             return (err.code as u8).max(1);
         }
@@ -1400,6 +1416,10 @@ pub fn run_cli(
         cfg.defaults.read_only,
         cfg.defaults.allow_channels.as_deref(),
     );
+    if let Err(err) = policy.validate() {
+        render_error(&err, json_mode, err_out);
+        return (err.code as u8).max(1);
+    }
     match execute_with_config(&cli, &cfg, policy, json_mode, factory, out) {
         Ok(()) => 0,
         Err(err) => {

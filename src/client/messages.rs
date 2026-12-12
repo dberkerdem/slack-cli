@@ -181,7 +181,9 @@ impl SlackClient {
             return Ok(format!("#{}", trimmed.trim_start_matches('#')));
         }
         let (_, cached) = self.resolve_channel(trimmed)?;
-        if let Some(name) = cached.filter(|_| !trimmed.starts_with('D')) {
+        if !trimmed.starts_with('D')
+            && let Some(name) = cached
+        {
             return Ok(format!("#{}", name.trim_start_matches('#')));
         }
         let info = self.api("conversations.info", &[("channel", trimmed)])?;

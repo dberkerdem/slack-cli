@@ -39,7 +39,7 @@ slack history @mike --limit 7d --include-activity
 slack thread "https://<workspace>.slack.com/archives/C.../p..."
 slack thread '#infra' 1733900000.123456 --limit 50
 
-# Search (supports filters, flexible dates like today/yesterday/'3 days ago', pagination, or permalink shortcut)
+# Search (supports filters, flexible dates like today/yesterday/'3 days ago' in UTC, pagination, or permalink shortcut)
 slack search "deployment rollback" --channel '#infra' --after "7 days ago" --sort timestamp --limit 15
 slack search --from @mike --threads-only --on today
 slack search "https://<workspace>.slack.com/archives/C.../p..."

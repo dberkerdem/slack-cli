@@ -152,7 +152,7 @@ impl SlackClient {
                 None,
             ));
         } else if opts.content_type == "markdown" {
-            Some(markdown_to_blocks(&text))
+            Some(markdown_to_blocks(&text)?)
         } else {
             None
         };

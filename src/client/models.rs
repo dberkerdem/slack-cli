@@ -109,6 +109,8 @@ pub struct UnreadChannel {
     pub channel_name: String,
     pub channel_type: String,
     pub unread_count: u64,
+    /// True when unread_count is a lower bound (history page cap or no history).
+    pub unread_count_capped: bool,
     pub mention_count: u64,
     pub last_read: String,
     pub latest: String,

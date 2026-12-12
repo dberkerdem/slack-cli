@@ -680,7 +680,9 @@ fn unreads_priority_muting_backfill_and_messages() {
     assert_eq!(chans[2]["channel_type"], "partner");
     assert_eq!(chans[2]["unread_count"], 1); // empty last_read conservative backfill
     assert_eq!(chans[3]["channel_type"], "internal");
-    assert_eq!(chans[3]["unread_count"], 2); // backfilled from history
+    assert_eq!(chans[3]["unread_count"], 1); // channel_join is not counted
+    assert_eq!(chans[3]["unread_count_capped"], false);
+    assert_eq!(chans[2]["unread_count_capped"], true); // no last_read: lower bound
 
     // Summary in text mode.
     let (code, out, _) = run_cmd(&factory, true, &["slack", "unreads", "--summary"]);
@@ -713,6 +715,121 @@ fn unreads_priority_muting_backfill_and_messages() {
     );
     assert_eq!(code, 0);
     assert!(out.contains("(no unread channels)"));
+
+    // --types takes a comma list; unknown values are usage errors, not empty results.
+    let (code, out, err) = run_cmd(
+        &factory,
+        false,
+        &["slack", "unreads", "--summary", "--types", "dm, group_dm"],
+    );
+    assert_eq!(code, 0, "stderr={err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let kinds: Vec<&str> = v["unread_channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["channel_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["dm", "group_dm"]);
+    for bad in ["dms", "channel", "dm,bogus", " , "] {
+        let (code, _, err) = run_cmd(&factory, false, &["slack", "unreads", "--types", bad]);
+        assert_eq!(code, 2, "types={bad} stderr={err}");
+    }
+}
+
+#[test]
+fn review_edge_cases_user_errors_search_fallback_and_content_subtypes() {
+    let server = MockSlackServer::start();
+    seed_users_and_channels(&server);
+    let tmp = TempDir::new("edge-cases");
+    let factory = TestFactory::new(&server, tmp.path.clone());
+
+    // `slack user` keeps the real error kind instead of reporting "not found".
+    server.on("/api/users.info", |req| {
+        match req.form_params().get("user").map(String::as_str) {
+            Some("U99LIMITED") => MockResponse::rate_limit(1),
+            Some("U99EXPIRED") => MockResponse::json(json!({"ok": false, "error": "invalid_auth"})),
+            Some("U99NOBODY1") => {
+                MockResponse::json(json!({"ok": false, "error": "user_not_found"}))
+            }
+            _ => MockResponse::json(json!({"ok": true})),
+        }
+    });
+    for (uid, code) in [
+        ("U99LIMITED", 4),
+        ("U99EXPIRED", 3),
+        ("U99NOBODY1", 5),
+        ("U99NOUSER0", 5),
+    ] {
+        assert_eq!(
+            run_cmd(&factory, false, &["slack", "user", uid]).0,
+            code,
+            "user={uid}"
+        );
+    }
+    // `users <UID>` treats not-found as an empty result but surfaces other errors.
+    assert_eq!(
+        run_cmd(&factory, false, &["slack", "users", "U99NOBODY1"]).0,
+        0
+    );
+    assert_eq!(
+        run_cmd(&factory, false, &["slack", "users", "U99LIMITED"]).0,
+        4
+    );
+
+    // Edge search down: the fallback pages through every user, not just the first 1000.
+    server.on("/edge/T01TESTTEAM/users/search", |_| {
+        MockResponse::status_text(500, "down")
+    });
+    server.on_api("users.list", |req| {
+        let page: usize = req
+            .form_params()
+            .get("cursor")
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let members: Vec<Value> = (0..200)
+            .map(|i| {
+                let n = page * 200 + i;
+                let name = if n == 1150 {
+                    "zed.late".to_string()
+                } else {
+                    format!("user{n}")
+                };
+                json!({"id": format!("U9{n:08}"), "name": name, "profile": {}})
+            })
+            .collect();
+        let next = if page < 5 {
+            (page + 1).to_string()
+        } else {
+            String::new()
+        };
+        json!({"ok": true, "members": members, "response_metadata": {"next_cursor": next}})
+    });
+    let (code, out, err) = run_cmd(&factory, false, &["slack", "users", "zed.late"]);
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(out.contains("zed.late"), "out={out}");
+
+    // File uploads with a comment and /me messages are content, not activity.
+    server.on_api("conversations.history", |_| {
+        json!({
+            "ok": true,
+            "messages": [
+                {"ts": "1733900004.000000", "subtype": "channel_join", "user": "U01MIKE01", "text": "joined"},
+                {"ts": "1733900003.000000", "subtype": "me_message", "user": "U01MIKE01", "text": "waves"},
+                {"ts": "1733900002.000000", "subtype": "file_share", "user": "U01MIKE01", "text": "see log"}
+            ]
+        })
+    });
+    let (code, out, err) = run_cmd(&factory, false, &["slack", "history", "C01GENERAL"]);
+    assert_eq!(code, 0, "stderr={err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let texts: Vec<&str> = v["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["see log", "waves"]);
 }
 
 #[test]
@@ -2297,15 +2414,50 @@ fn remaining_cli_formatting_and_client_edge_paths() {
         .0,
         0
     );
-    // - search with --channel C99UNLISTED (not in channel_names_cache -> fallback closure)
+    // - search --channel with IDs missing from the name cache: names come from
+    //   conversations.info, and DM IDs become <@U...> (Slack matches DMs by user).
+    server.on_api("conversations.info", |req| {
+        match req.form_params().get("channel").map(String::as_str) {
+            Some("D99UNLISTD") => json!({"ok": true, "channel": {"id": "D99UNLISTD", "is_im": true, "user": "U99DMUSER1"}}),
+            Some("C99NONAME0") => json!({"ok": true, "channel": {"id": "C99NONAME0"}}),
+            _ => json!({"ok": true, "channel": {"id": "C99UNLISTED", "name": "unlisted"}}),
+        }
+    });
+    let last_search_query = |server: &MockSlackServer| {
+        server
+            .recorded()
+            .iter()
+            .rev()
+            .find(|r| r.path.ends_with("/search.messages"))
+            .and_then(|r| r.form_params().get("query").cloned())
+            .unwrap_or_default()
+    };
+    for (channel, expected) in [
+        ("C99UNLISTED", "in:#unlisted"),
+        ("D99UNLISTD", "in:<@U99DMUSER1>"),
+        ("@U99DMUSER1", "in:<@U99DMUSER1>"),
+        ("#general", "in:#general"),
+    ] {
+        let (code, _, err) = run_cmd(
+            &factory,
+            false,
+            &["slack", "search", "hi", "--channel", channel],
+        );
+        assert_eq!(code, 0, "channel={channel} stderr={err}");
+        assert!(
+            last_search_query(&server).contains(expected),
+            "channel={channel} query={}",
+            last_search_query(&server)
+        );
+    }
     assert_eq!(
         run_cmd(
             &factory,
             false,
-            &["slack", "search", "hi", "--channel", "C99UNLISTED"]
+            &["slack", "search", "hi", "--channel", "C99NONAME0"]
         )
         .0,
-        0
+        5
     );
     // - list_channels filter matching purpose (hits purpose closure) + users.conversations without "channels" array
     let (code, out, _) = run_cmd(
@@ -2519,6 +2671,26 @@ fn config_and_doctor_cli_end_to_end() {
         .output()
         .unwrap();
     assert_eq!(bad_cfg.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_cfg.stderr).contains("slack.toml"));
+
+    // schema needs no config; doctor reports the broken config as a failed check.
+    let schema = Command::new(bin)
+        .arg("schema")
+        .env("HOME", &home)
+        .env("SLACK_HOME", &slack_home)
+        .output()
+        .unwrap();
+    assert_eq!(schema.status.code(), Some(0));
+    let doctor = Command::new(bin)
+        .arg("doctor")
+        .env("HOME", &home)
+        .env("SLACK_HOME", &slack_home)
+        .output()
+        .unwrap();
+    assert_eq!(doctor.status.code(), Some(2));
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(report["checks"][0]["name"], "config");
+    assert_eq!(report["checks"][0]["status"], "error");
 
     // SlackClient::from_app_config constructs cleanly
     let live_client = SlackClient::from_app_config(

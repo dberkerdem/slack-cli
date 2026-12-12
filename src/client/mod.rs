@@ -414,6 +414,7 @@ mod tests {
             team: "Acme".into(),
             user: "alice".into(),
             url: "https://acme.slack.com/".into(),
+            unverified_error: None,
         };
         let mut client = SlackClient::with_config(
             session,

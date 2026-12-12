@@ -21,8 +21,50 @@ pub fn is_truthy(val: Option<&str>) -> bool {
     )
 }
 
+fn is_allow_all(rule: &str) -> bool {
+    rule.eq_ignore_ascii_case("true") || rule == "1"
+}
+
+fn is_channel_id(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some('C' | 'D' | 'G'))
+        && s.len() > 1
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+/// Rejects rules that would silently match nothing: items that are not
+/// channel IDs (names, `#name`, lowercase) and lists mixing `!` and plain items.
+pub fn validate_channel_rule(rule: &str) -> Result<()> {
+    let rule = rule.trim();
+    if is_allow_all(rule) {
+        return Ok(());
+    }
+    let items: Vec<&str> = rule
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let negated = items.iter().filter(|i| i.starts_with('!')).count();
+    if negated != 0 && negated != items.len() {
+        return Err(SlackError::usage(
+            format!("channel rule '{rule}' mixes allow and '!' deny items"),
+            Some("Use only IDs (allowlist) or only !IDs (denylist).".into()),
+        ));
+    }
+    if let Some(bad) = items
+        .iter()
+        .find(|i| !is_channel_id(i.trim_start_matches('!')))
+    {
+        return Err(SlackError::usage(
+            format!("channel rule item '{bad}' is not a channel ID"),
+            Some("Use uppercase channel IDs like C0123ABCD, not names.".into()),
+        ));
+    }
+    Ok(())
+}
+
 fn rule_allows_channel(rule: &str, channel_id: &str) -> bool {
-    if rule.eq_ignore_ascii_case("true") || rule == "1" {
+    if is_allow_all(rule) {
         return true;
     }
     let items: Vec<&str> = rule
@@ -135,6 +177,12 @@ impl WritePolicy {
             cfg_read_only,
             cfg_allow_channels,
         )
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.channel_rules
+            .iter()
+            .try_for_each(|r| validate_channel_rule(r))
     }
 
     pub fn check_write(&self, action: &str) -> Result<()> {

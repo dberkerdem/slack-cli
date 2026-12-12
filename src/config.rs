@@ -147,7 +147,12 @@ impl AppConfig {
 
         let (raw, config_loaded) = if config_file.exists() {
             let text = fs::read_to_string(&config_file)?;
-            let parsed: RawConfig = toml::from_str(&text)?;
+            let parsed: RawConfig = toml::from_str(&text).map_err(|e| {
+                SlackError::usage(
+                    format!("invalid TOML config {}: {e}", config_file.display()),
+                    Some("Fix the file, or point SLACK_CONFIG at another one.".into()),
+                )
+            })?;
             (parsed, true)
         } else if explicit_config {
             return Err(SlackError::not_found(

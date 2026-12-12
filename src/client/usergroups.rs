@@ -90,6 +90,15 @@ impl SlackClient {
             .collect())
     }
 
+    fn check_usergroup_channels(&self, action: &str, channels: Option<&str>) -> Result<()> {
+        channels
+            .into_iter()
+            .flat_map(|c| c.split(','))
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .try_for_each(|c| self.policy.check_channel_write(action, c))
+    }
+
     pub fn usergroups_create(
         &mut self,
         name: &str,
@@ -98,6 +107,7 @@ impl SlackClient {
         channels: Option<&str>,
     ) -> Result<UserGroupInfo> {
         self.policy.check_write("create usergroup")?;
+        self.check_usergroup_channels("create usergroup", channels)?;
         let mut params = vec![("name", name)];
         if let Some(h) = handle {
             params.push(("handle", h));
@@ -130,6 +140,7 @@ impl SlackClient {
                 None,
             ));
         }
+        self.check_usergroup_channels("update usergroup", channels)?;
         let mut params = vec![("usergroup", usergroup_id)];
         if let Some(n) = name {
             params.push(("name", n));

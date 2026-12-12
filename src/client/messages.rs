@@ -165,9 +165,44 @@ impl SlackClient {
         })
     }
 
+    /// Builds the `in:` search value. Slack matches channels by name and DMs by
+    /// `<@U...>`, so IDs are resolved; a cold name cache falls back to conversations.info.
+    fn search_in_filter(&mut self, ch: &str) -> Result<String> {
+        let trimmed = ch.trim();
+        if trimmed.starts_with('@') {
+            return Ok(self.resolve_user_id_for_search(trimmed));
+        }
+        let is_id = trimmed.len() >= 9
+            && matches!(trimmed.as_bytes()[0], b'C' | b'G' | b'D')
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        if !is_id {
+            return Ok(format!("#{}", trimmed.trim_start_matches('#')));
+        }
+        let (_, cached) = self.resolve_channel(trimmed)?;
+        if let Some(name) = cached.filter(|_| !trimmed.starts_with('D')) {
+            return Ok(format!("#{}", name.trim_start_matches('#')));
+        }
+        let info = self.api("conversations.info", &[("channel", trimmed)])?;
+        let channel = info.get("channel").unwrap_or(&Value::Null);
+        if let Some(uid) = channel.get("user").and_then(Value::as_str) {
+            return Ok(format!("<@{uid}>"));
+        }
+        match channel.get("name").and_then(Value::as_str) {
+            Some(name) => Ok(format!("#{name}")),
+            None => Err(SlackError::not_found(
+                format!("cannot resolve a name for channel '{trimmed}'"),
+                Some("Pass the channel as #name instead.".into()),
+            )),
+        }
+    }
+
     pub(super) fn is_activity_subtype(msg: &Value) -> bool {
         match msg.get("subtype").and_then(Value::as_str) {
-            None | Some("" | "bot_message" | "thread_broadcast") => false,
+            None | Some("" | "bot_message" | "thread_broadcast" | "file_share" | "me_message") => {
+                false
+            }
             Some(_) => true,
         }
     }
@@ -356,14 +391,8 @@ impl SlackClient {
             extra_filters.push(("is", "thread".to_string()));
         }
         if let Some(ch) = opts.channel {
-            let trimmed = ch.trim();
-            if trimmed.len() >= 9 && matches!(trimmed.as_bytes()[0], b'C' | b'G') {
-                let (_, name_opt) = self.resolve_channel(trimmed)?;
-                let name = name_opt.unwrap_or_else(|| trimmed.to_string());
-                extra_filters.push(("in", format!("#{}", name.trim_start_matches('#'))));
-            } else {
-                extra_filters.push(("in", format!("#{}", trimmed.trim_start_matches('#'))));
-            }
+            let filter = self.search_in_filter(ch)?;
+            extra_filters.push(("in", filter));
         } else if let Some(dm) = opts.dm {
             let u = self.resolve_user_id_for_search(dm);
             extra_filters.push(("in", u));

@@ -1,0 +1,40 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        files: \.rs$
+        pass_filenames: false
+
+      - id: cargo-check-locked
+        name: cargo check --locked
+        entry: cargo check --locked
+        language: system
+        files: Cargo\.(toml|lock)$
+        pass_filenames: false
+
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --all-targets -- -D warnings
+        language: system
+        files: (\.rs$|Cargo\.(toml|lock)$)
+        pass_filenames: false
+
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test --locked
+        language: system
+        files: (\.rs$|Cargo\.(toml|lock)$)
+        pass_filenames: false

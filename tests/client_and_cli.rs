@@ -1915,6 +1915,15 @@ fn remaining_cli_formatting_and_client_edge_paths() {
         1
     );
 
+    // Untrusted download host is rejected before sending credentials.
+    server.push_api(
+        "files.info",
+        json!({"ok": true, "file": {"id": "F_EVIL", "name": "evil.txt", "url_private": "https://evil.example.com/steal"}}),
+    );
+    let (code, _, err) = run_cmd(&factory, false, &["slack", "download", "F_EVIL"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("untrusted download host"));
+
     let ok_url = format!("{}/files/ok", server.base_url);
     server.push_api("files.info", json!({"ok": true, "file": {"id": "F_OK", "name": "ok.txt", "mimetype": "text/plain", "url_private": ok_url}}));
     server.push(

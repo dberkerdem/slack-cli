@@ -1,10 +1,46 @@
+use std::io::Read;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::Value;
+use url::Url;
 
 use super::{ActionResult, DownloadedFile, SendOpts, SendResult, SlackClient};
 use crate::error::{Result, SlackError};
 use crate::format::{is_text_mimetype, is_unfurling_enabled, markdown_to_blocks};
+
+fn is_slack_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("slack.com") || host.to_ascii_lowercase().ends_with(".slack.com")
+}
+
+/// Ensure we only attach Slack credentials (`Authorization` + `Cookie`) to trusted hosts.
+///
+/// In production (`https://*.slack.com`), requires `https` and a `*.slack.com` host.
+/// For custom/test endpoints (e.g. local mock server), requires matching scheme and host.
+pub(crate) fn validate_download_url(download_url: &str, api_base: &str) -> Result<()> {
+    let target = Url::parse(download_url)
+        .map_err(|_| SlackError::general("file download URL is invalid"))?;
+    let target_host = target
+        .host_str()
+        .ok_or_else(|| SlackError::general("file download URL is missing a host"))?;
+
+    let api = Url::parse(api_base)
+        .map_err(|_| SlackError::general("configured Slack API base URL is invalid"))?;
+    let api_host = api.host_str().unwrap_or_default();
+
+    let allowed = if api.scheme() == "https" && is_slack_host(api_host) {
+        target.scheme() == "https" && is_slack_host(target_host)
+    } else {
+        target.scheme() == api.scheme() && target_host.eq_ignore_ascii_case(api_host)
+    };
+
+    if !allowed {
+        return Err(SlackError::general(format!(
+            "refusing to send Slack credentials to untrusted download host '{target_host}'"
+        )));
+    }
+    Ok(())
+}
 
 impl SlackClient {
     pub fn download_file(&mut self, file_id: &str, max_bytes: u64) -> Result<DownloadedFile> {
@@ -32,6 +68,8 @@ impl SlackClient {
                 SlackError::general(format!("file '{file_id}' has no downloadable URL"))
             })?;
 
+        validate_download_url(download_url, &self.endpoints.api_base)?;
+
         let resp = self
             .http
             .get(download_url)
@@ -45,17 +83,15 @@ impl SlackClient {
                 resp.status().as_u16()
             )));
         }
-        let bytes = resp
-            .bytes()
-            .map_err(|e| SlackError::general(format!("file download read error: {e}")))?
-            .to_vec();
+
+        let mut bytes = Vec::new();
+        resp.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| SlackError::general(format!("file download read error: {e}")))?;
 
         if bytes.len() as u64 > max_bytes {
             return Err(SlackError::usage(
-                format!(
-                    "downloaded size {} bytes exceeds limit of {max_bytes} bytes",
-                    bytes.len()
-                ),
+                format!("downloaded size exceeds limit of {max_bytes} bytes"),
                 Some("Increase --max-bytes to download larger files.".into()),
             ));
         }
@@ -315,5 +351,25 @@ impl SlackClient {
             channel_id: Some(channel_id),
             ts: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_download_url_enforces_trusted_hosts() {
+        let prod = "https://slack.com/api";
+        assert!(validate_download_url("https://files.slack.com/files-pri/T1/a.png", prod).is_ok());
+        assert!(validate_download_url("https://slack.com/files/a.png", prod).is_ok());
+        assert!(validate_download_url("http://files.slack.com/files-pri/T1/a.png", prod).is_err());
+        assert!(validate_download_url("https://evil.example.com/a.png", prod).is_err());
+        assert!(validate_download_url("https://not-slack.com/a.png", prod).is_err());
+        assert!(validate_download_url("not a url", prod).is_err());
+
+        let local = "http://127.0.0.1:8080/api";
+        assert!(validate_download_url("http://127.0.0.1:8080/files/a.png", local).is_ok());
+        assert!(validate_download_url("https://evil.example.com/a.png", local).is_err());
     }
 }

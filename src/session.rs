@@ -59,7 +59,7 @@ impl KeychainSource {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub struct SlackSession {
     #[serde(skip_serializing)]
     pub token: String,
@@ -70,6 +70,20 @@ pub struct SlackSession {
     pub team: String,
     pub user: String,
     pub url: String,
+}
+
+impl std::fmt::Debug for SlackSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackSession")
+            .field("token", &"[REDACTED]")
+            .field("cookie", &"[REDACTED]")
+            .field("team_id", &self.team_id)
+            .field("user_id", &self.user_id)
+            .field("team", &self.team)
+            .field("user", &self.user)
+            .field("url", &self.url)
+            .finish()
+    }
 }
 
 pub fn build_http_client() -> Client {
@@ -454,4 +468,27 @@ pub fn discover_sessions_with_root(
         now_unix_secs(),
         timeout,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slack_session_debug_redacts_secrets() {
+        let s = SlackSession {
+            token: "xoxc-super-secret-token-value".into(),
+            cookie: "xoxd-super-secret-cookie-value".into(),
+            team_id: "T01".into(),
+            user_id: "U01".into(),
+            team: "acme".into(),
+            user: "alice".into(),
+            url: "https://acme.slack.com/".into(),
+        };
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("xoxc-super-secret"));
+        assert!(!dbg.contains("xoxd-super-secret"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("T01"));
+    }
 }

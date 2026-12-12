@@ -113,18 +113,12 @@ impl SlackClient {
 
         self.flush_user_cache();
 
-        if let Some(parent) = cache_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let payload = CachedChannels {
             fetched_at: now_unix_secs(),
             channels: channels.clone(),
         };
         let json = serde_json::to_string(&payload).expect("channel cache is serializable");
-        let tmp = cache_path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &cache_path);
-        }
+        let _ = super::write_private_cache_file(&cache_path, &json);
 
         Ok(channels)
     }

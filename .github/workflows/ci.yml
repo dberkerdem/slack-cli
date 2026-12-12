@@ -17,7 +17,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt, clippy, llvm-tools-preview
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -29,6 +29,35 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked
+
+      - name: Check line coverage (>= 95%)
+        run: |
+          set -euo pipefail
+          HOST_TRIPLE="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          LLVM_BIN="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin"
+          COV_DIR="$(mktemp -d)"
+          trap 'rm -rf "$COV_DIR"' EXIT
+          RUSTFLAGS="-C instrument-coverage" \
+            LLVM_PROFILE_FILE="${COV_DIR}/slack-%p-%m.profraw" \
+            cargo test --locked --target-dir "${COV_DIR}/target" --quiet
+          "${LLVM_BIN}/llvm-profdata" merge -sparse "${COV_DIR}"/*.profraw -o "${COV_DIR}/slack.profdata"
+          BINS=()
+          while IFS= read -r bin; do
+            BINS+=(--object "$bin")
+          done < <(RUSTFLAGS="-C instrument-coverage" \
+            cargo test --locked --target-dir "${COV_DIR}/target" --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable')
+          if [ "${#BINS[@]}" -eq 0 ]; then
+            echo "No instrumented binaries found" >&2
+            exit 1
+          fi
+          REPORT="$("${LLVM_BIN}/llvm-cov" report \
+            --instr-profile="${COV_DIR}/slack.profdata" \
+            --ignore-filename-regex='(/.cargo/|/rustc/|/.rustup/|/tests/)' \
+            "${BINS[@]}")"
+          echo "$REPORT"
+          LINE_PCT="$(echo "$REPORT" | awk '/^TOTAL/ { gsub(/%/, "", $10); print $10 }')"
+          awk -v pct="$LINE_PCT" 'BEGIN { if (pct + 0 < 95.0) { printf "Line coverage %.2f%% is below 95.00%% threshold\n", pct; exit 1 } }'
 
   audit:
     name: Security Audit (RustSec)

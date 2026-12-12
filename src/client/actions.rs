@@ -169,6 +169,7 @@ impl SlackClient {
                 thread_ts: opts.thread_ts.map(str::to_string),
                 unfurl,
                 marked_read: false,
+                mark_read_error: None,
                 text,
                 blocks,
             });
@@ -202,14 +203,17 @@ impl SlackClient {
         let posted_ts = res.get("ts").and_then(Value::as_str).map(str::to_string);
 
         let mut marked_read = false;
+        let mut mark_read_error = None;
         if opts.mark_read
             && let Some(ts_val) = posted_ts.as_deref()
         {
-            self.api(
+            match self.api(
                 "conversations.mark",
                 &[("channel", &channel_id), ("ts", ts_val)],
-            )?;
-            marked_read = true;
+            ) {
+                Ok(_) => marked_read = true,
+                Err(e) => mark_read_error = Some(e.message),
+            }
         }
 
         Ok(SendResult {
@@ -220,6 +224,7 @@ impl SlackClient {
             thread_ts: opts.thread_ts.map(str::to_string),
             unfurl,
             marked_read,
+            mark_read_error,
             text,
             blocks,
         })

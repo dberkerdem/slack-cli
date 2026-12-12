@@ -11,6 +11,7 @@ pub struct WritePolicy {
     pub read_only: bool,
     pub allow_write: bool,
     pub allowed_channels: Option<String>,
+    pub channel_rules: Vec<String>,
 }
 
 pub fn is_truthy(val: Option<&str>) -> bool {
@@ -18,6 +19,31 @@ pub fn is_truthy(val: Option<&str>) -> bool {
         val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
+}
+
+fn rule_allows_channel(rule: &str, channel_id: &str) -> bool {
+    if rule.eq_ignore_ascii_case("true") || rule == "1" {
+        return true;
+    }
+    let items: Vec<&str> = rule
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return true;
+    }
+    let is_negated = items[0].starts_with('!');
+    for item in items {
+        if is_negated {
+            if item.trim_start_matches('!') == channel_id {
+                return false;
+            }
+        } else if item == channel_id {
+            return true;
+        }
+    }
+    is_negated
 }
 
 impl WritePolicy {
@@ -29,17 +55,49 @@ impl WritePolicy {
         env_allow_write: Option<&str>,
         env_allow_channels: Option<&str>,
     ) -> Self {
-        let read_only = cli_read_only || is_truthy(env_read_only);
+        Self::from_sources(
+            cli_read_only,
+            cli_allow_write,
+            cli_allow_channels,
+            env_read_only,
+            env_allow_write,
+            env_allow_channels,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_sources(
+        cli_read_only: bool,
+        cli_allow_write: bool,
+        cli_allow_channels: Option<&str>,
+        env_read_only: Option<&str>,
+        env_allow_write: Option<&str>,
+        env_allow_channels: Option<&str>,
+        cfg_read_only: bool,
+        cfg_allow_channels: Option<&str>,
+    ) -> Self {
+        let read_only = cli_read_only || cfg_read_only || is_truthy(env_read_only);
         let allow_write = !read_only && (cli_allow_write || is_truthy(env_allow_write));
-        let allowed_channels = cli_allow_channels
-            .or(env_allow_channels)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        // Intersect all non-empty channel rules (config, env, CLI) so flags/env
+        // can only narrow a config restriction, never widen or clear it.
+        let mut channel_rules = Vec::new();
+        for src in [cfg_allow_channels, env_allow_channels, cli_allow_channels] {
+            if let Some(s) = src.map(str::trim).filter(|s| !s.is_empty()) {
+                channel_rules.push(s.to_string());
+            }
+        }
+        let allowed_channels = if channel_rules.is_empty() {
+            None
+        } else {
+            Some(channel_rules.join(" & "))
+        };
         Self {
             read_only,
             allow_write,
             allowed_channels,
+            channel_rules,
         }
     }
 
@@ -67,15 +125,15 @@ impl WritePolicy {
         let env_ro = std::env::var("SLACK_READ_ONLY").ok();
         let env_aw = std::env::var("SLACK_ALLOW_WRITE").ok();
         let env_ac = std::env::var("SLACK_ALLOWED_CHANNELS").ok();
-        Self::from_flags_and_env(
-            cli_read_only || cfg_read_only,
+        Self::from_sources(
+            cli_read_only,
             cli_allow_write,
-            cli_allow_channels
-                .or(env_ac.as_deref())
-                .or(cfg_allow_channels),
+            cli_allow_channels,
             env_ro.as_deref(),
             env_aw.as_deref(),
-            None,
+            env_ac.as_deref(),
+            cfg_read_only,
+            cfg_allow_channels,
         )
     }
 
@@ -96,31 +154,16 @@ impl WritePolicy {
     }
 
     pub fn is_channel_allowed(&self, channel_id: &str) -> bool {
+        if !self.channel_rules.is_empty() {
+            return self
+                .channel_rules
+                .iter()
+                .all(|rule| rule_allows_channel(rule, channel_id));
+        }
         let Some(cfg) = self.allowed_channels.as_deref() else {
             return true;
         };
-        if cfg.eq_ignore_ascii_case("true") || cfg == "1" {
-            return true;
-        }
-        let items: Vec<&str> = cfg
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if items.is_empty() {
-            return true;
-        }
-        let is_negated = items[0].starts_with('!');
-        for item in items {
-            if is_negated {
-                if item.trim_start_matches('!') == channel_id {
-                    return false;
-                }
-            } else if item == channel_id {
-                return true;
-            }
-        }
-        is_negated
+        rule_allows_channel(cfg, channel_id)
     }
 
     pub fn check_channel_write(&self, action: &str, channel_id: &str) -> Result<()> {
@@ -150,5 +193,43 @@ impl WritePolicy {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_rules_intersect_and_empty_flag_cannot_clear_config() {
+        // Empty CLI flag cannot remove config allowlist
+        let p = WritePolicy::from_sources(
+            false,
+            true,
+            Some(""),
+            None,
+            None,
+            None,
+            false,
+            Some("C1,C2"),
+        );
+        assert!(p.is_channel_allowed("C1"));
+        assert!(p.is_channel_allowed("C2"));
+        assert!(!p.is_channel_allowed("C3"));
+
+        // CLI flag can only narrow config allowlist, never widen it
+        let p2 = WritePolicy::from_sources(
+            false,
+            true,
+            Some("C2,C3"),
+            None,
+            None,
+            None,
+            false,
+            Some("C1,C2"),
+        );
+        assert!(!p2.is_channel_allowed("C1"));
+        assert!(p2.is_channel_allowed("C2"));
+        assert!(!p2.is_channel_allowed("C3"));
     }
 }

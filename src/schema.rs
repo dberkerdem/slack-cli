@@ -140,6 +140,12 @@ pub fn schema_json() -> Value {
                 "description": "Initialize ~/.slack/slack.toml, inspect resolved paths and defaults, or print the active config file path."
             },
             {
+                "name": "cache",
+                "mutating": "clear=local cache files",
+                "usage": "slack cache clear",
+                "description": "Remove cached channel and user JSON files from cache_dir."
+            },
+            {
                 "name": "doctor",
                 "mutating": false,
                 "usage": "slack doctor",

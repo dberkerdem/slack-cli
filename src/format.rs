@@ -162,19 +162,26 @@ pub fn parse_limit_or_duration(input: &str, now_secs: u64) -> Result<HistoryLimi
         if let Ok(n) = num_part.parse::<i64>()
             && n > 0
         {
-            let days_now = (now_secs as i64).div_euclid(86_400);
-            let (y, m, d) = civil_from_days(days_now);
-            let oldest_days = match unit {
-                "d" => Some(days_now - (n - 1)),
-                "w" => Some(days_now - (n * 7 - 1)),
+            let oldest_secs = match unit {
+                "d" => Some(
+                    (now_secs as i64)
+                        .saturating_sub(n.saturating_mul(86_400))
+                        .max(0),
+                ),
+                "w" => Some(
+                    (now_secs as i64)
+                        .saturating_sub(n.saturating_mul(7 * 86_400))
+                        .max(0),
+                ),
                 "m" => {
+                    let days_now = (now_secs as i64).div_euclid(86_400);
+                    let (y, m, d) = civil_from_days(days_now);
                     let (oy, om, od) = subtract_months(y, m, d, n);
-                    Some(days_from_civil(oy, om, od))
+                    Some((days_from_civil(oy, om, od) * 86_400).max(0))
                 }
                 _ => None,
             };
-            if let Some(od) = oldest_days {
-                let oldest_secs = od * 86_400;
+            if let Some(oldest_secs) = oldest_secs {
                 return Ok(HistoryLimit::Duration {
                     oldest: format!("{oldest_secs}.000000"),
                     latest: format!("{now_secs}.000000"),
@@ -849,7 +856,59 @@ pub fn extract_email_files_text(files: &Value) -> String {
     parts.join(" ")
 }
 
-/// Convert simple markdown text into Slack Block Kit section/header/divider blocks.
+const SLACK_MAX_BLOCKS: usize = 50;
+const SLACK_MAX_SECTION_TEXT_CHARS: usize = 3000;
+const SLACK_MAX_HEADER_TEXT_CHARS: usize = 150;
+
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn split_chunks(s: &str, max_chars: usize) -> Vec<String> {
+    if s.chars().count() <= max_chars {
+        return vec![s.to_string()];
+    }
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+    for line in s.lines() {
+        let line_len = line.chars().count();
+        if line_len > max_chars {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+                current_len = 0;
+            }
+            let mut rest = line;
+            while !rest.is_empty() {
+                let piece = truncate_chars(rest, max_chars);
+                chunks.push(piece.to_string());
+                rest = &rest[piece.len()..];
+            }
+            continue;
+        }
+        let extra = if current.is_empty() { 0 } else { 1 };
+        if current_len + extra + line_len > max_chars {
+            chunks.push(std::mem::take(&mut current));
+            current_len = 0;
+        }
+        if !current.is_empty() {
+            current.push('\n');
+            current_len += 1;
+        }
+        current.push_str(line);
+        current_len += line_len;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Convert simple markdown text into Slack Block Kit section/header/divider blocks,
+/// respecting Slack's block count (50), section text (3000 chars), and header (150 chars) limits.
 pub fn markdown_to_blocks(md: &str) -> Value {
     let mut blocks = Vec::new();
     let mut para = Vec::new();
@@ -857,25 +916,38 @@ pub fn markdown_to_blocks(md: &str) -> Value {
     let flush = |para: &mut Vec<String>, blocks: &mut Vec<Value>| {
         if !para.is_empty() {
             let text = para.join("\n");
-            blocks.push(json!({
-                "type": "section",
-                "text": { "type": "mrkdwn", "text": text }
-            }));
+            for chunk in split_chunks(&text, SLACK_MAX_SECTION_TEXT_CHARS) {
+                if blocks.len() >= SLACK_MAX_BLOCKS {
+                    break;
+                }
+                blocks.push(json!({
+                    "type": "section",
+                    "text": { "type": "mrkdwn", "text": chunk }
+                }));
+            }
             para.clear();
         }
     };
 
     for line in md.lines() {
+        if blocks.len() >= SLACK_MAX_BLOCKS {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed == "---" || trimmed == "***" {
             flush(&mut para, &mut blocks);
-            blocks.push(json!({ "type": "divider" }));
+            if blocks.len() < SLACK_MAX_BLOCKS {
+                blocks.push(json!({ "type": "divider" }));
+            }
         } else if let Some(rest) = trimmed.strip_prefix("# ") {
             flush(&mut para, &mut blocks);
-            blocks.push(json!({
-                "type": "header",
-                "text": { "type": "plain_text", "text": rest.trim() }
-            }));
+            if blocks.len() < SLACK_MAX_BLOCKS {
+                let header = truncate_chars(rest.trim(), SLACK_MAX_HEADER_TEXT_CHARS);
+                blocks.push(json!({
+                    "type": "header",
+                    "text": { "type": "plain_text", "text": header }
+                }));
+            }
         } else if trimmed.is_empty() {
             flush(&mut para, &mut blocks);
         } else {
@@ -883,6 +955,7 @@ pub fn markdown_to_blocks(md: &str) -> Value {
         }
     }
     flush(&mut para, &mut blocks);
+    blocks.truncate(SLACK_MAX_BLOCKS);
     Value::Array(blocks)
 }
 

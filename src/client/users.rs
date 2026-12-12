@@ -127,7 +127,7 @@ impl SlackClient {
         let now = now_unix_secs();
         let mut users = Vec::new();
         let mut cursor = String::new();
-        for _ in 0..20 {
+        for _ in 0..200 {
             let mut params = vec![("limit", "200")];
             if !cursor.is_empty() {
                 params.push(("cursor", cursor.as_str()));

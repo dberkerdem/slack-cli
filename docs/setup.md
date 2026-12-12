@@ -16,7 +16,7 @@ Download the tarball for your Mac architecture from the [Releases page](https://
 - Intel: `x86_64-apple-darwin`
 
 ```bash
-VERSION="v0.1.0"
+VERSION="v0.1.1"
 ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ]; then
   TARGET="aarch64-apple-darwin"
@@ -78,7 +78,7 @@ slack doctor
 slack whoami
 ```
 
-On the first run, macOS may ask to allow `security` to read `Slack Safe Storage` from your login Keychain. Choose **Always Allow** so background scripts and agents are not blocked by a prompt.
+On the first run, macOS may ask to allow `/usr/bin/security` to read `Slack Safe Storage` from your login Keychain. Choose **Allow** for interactive use. Only choose **Always Allow** for unattended scripts if you accept the tradeoff: granting `/usr/bin/security` permanent access allows any local process running as your user to read `Slack Safe Storage` via `/usr/bin/security` without a prompt.
 
 ## Configuration
 

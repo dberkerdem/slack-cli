@@ -150,9 +150,11 @@ impl SlackClient {
     }
 
     fn warm_channel_names_from_disk(&mut self) {
+        let now = crate::format::now_unix_secs();
         for all in [false, true] {
             if let Ok(text) = fs::read_to_string(self.channels_cache_path(all))
                 && let Ok(cached) = serde_json::from_str::<CachedChannels>(&text)
+                && now.saturating_sub(cached.fetched_at) < self.channel_cache_ttl_secs
             {
                 for ch in cached.channels {
                     self.channel_names_cache.insert(ch.id, ch.name);
@@ -162,6 +164,14 @@ impl SlackClient {
     }
 
     pub fn flush_user_cache(&mut self) {
+        let now = crate::format::now_unix_secs();
+        let before = self.user_cache.users.len();
+        self.user_cache
+            .users
+            .retain(|_, entry| now.saturating_sub(entry.fetched_at) < self.user_cache_ttl_secs);
+        if self.user_cache.users.len() != before {
+            self.user_cache_dirty = true;
+        }
         if !self.user_cache_dirty {
             return;
         }
@@ -291,6 +301,30 @@ impl SlackClient {
     }
 }
 
+/// Remove cached channel, user, and temporary JSON files from `cache_dir`.
+pub fn clear_cache(cache_dir: &Path) -> Result<usize> {
+    if !cache_dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in fs::read_dir(cache_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_cache_file = (name.starts_with("channels-") || name.starts_with("users-"))
+            && (name.ends_with(".json") || name.ends_with(".json.tmp"));
+        if is_cache_file {
+            fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Write a cache file atomically with owner-only permissions (`0700` dir, `0600` file on Unix).
 pub(super) fn write_private_cache_file(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
@@ -347,6 +381,23 @@ mod tests {
         let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_cache_removes_only_slack_cache_files() {
+        let dir = std::env::temp_dir().join(format!("slack-cache-clear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("channels-mine-T01.json"), "{}").unwrap();
+        fs::write(dir.join("users-T01.json"), "{}").unwrap();
+        fs::write(dir.join("users-T01.json.tmp"), "{}").unwrap();
+        fs::write(dir.join("keep.txt"), "hi").unwrap();
+
+        let removed = clear_cache(&dir).unwrap();
+        assert_eq!(removed, 3);
+        assert!(dir.join("keep.txt").exists());
+        assert!(!dir.join("users-T01.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

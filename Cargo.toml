@@ -1,6 +1,6 @@
 [package]
 name = "slack"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Agent-friendly local Slack CLI with full MCP feature parity and strict write safety"
 license = "MIT"

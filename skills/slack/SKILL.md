@@ -25,6 +25,7 @@ All directory paths (`cache_dir`, `slack_data_dir`) and defaults (`team`, cache 
 # Session, config & health checks
 slack whoami
 slack config init | show | path
+slack cache clear
 slack doctor
 
 # Channels (joined by default, --all for workspace, --dms, --types, --filter, --sort, --cursor)
@@ -33,19 +34,19 @@ slack channels --all --dms --sort popularity --limit 50
 
 # History & threads (accepts C/G/D ID, #channel-name, @username, or Slack permalink)
 # --limit accepts a count (1..200) or duration (1d, 7d, 1w, 1m)
-slack history #infra --since 24h --limit 30
+slack history '#infra' --since 24h --limit 30
 slack history @mike --limit 7d --include-activity
 slack thread "https://<workspace>.slack.com/archives/C.../p..."
-slack thread #infra 1733900000.123456 --limit 50
+slack thread '#infra' 1733900000.123456 --limit 50
 
 # Search (supports filters, flexible dates like today/yesterday/'3 days ago', pagination, or permalink shortcut)
-slack search "deployment rollback" --channel #infra --after "7 days ago" --sort timestamp --limit 15
+slack search "deployment rollback" --channel '#infra' --after "7 days ago" --sort timestamp --limit 15
 slack search --from @mike --threads-only --on today
 slack search "https://<workspace>.slack.com/archives/C.../p..."
 
 # Unreads (priority: dm > group_dm > partner > internal; skips muted unless --include-muted)
 slack unreads
-slack unreads --summary --mentions-only --channel-types dm
+slack unreads --summary --mentions-only --types dm
 
 # Users & file downloads
 slack user U01234567
@@ -65,18 +66,18 @@ Never run mutating commands unless the user explicitly asked for the write actio
 
 ```bash
 # Safe preview (works even under --read-only; never calls chat.postMessage)
-slack send #infra "Deploy complete" --dry-run
+slack send '#infra' "Deploy complete" --dry-run
 
 # Actually send (requires BOTH --allow-write AND --yes)
-slack --allow-write send #infra "Deploy complete" --yes
-slack --allow-write send #infra "Thread reply" --thread-ts 1733900000.123456 --unfurl "github.com" --yes
+slack --allow-write send '#infra' "Deploy complete" --yes
+slack --allow-write send '#infra' "Thread reply" --thread-ts 1733900000.123456 --unfurl "github.com" --yes
 
 # Reactions, read cursor, channel membership
 slack --allow-write react <permalink-or-channel> [ts] thumbsup
 slack --allow-write unreact <permalink-or-channel> [ts] thumbsup
-slack --allow-write mark #infra [ts]
-slack --allow-write join #public-channel
-slack --allow-write leave #channel
+slack --allow-write mark '#infra' [ts]
+slack --allow-write join '#public-channel'
+slack --allow-write leave '#channel'
 
 # Save for Later & Usergroups mutations
 slack --allow-write saved update C01234567 1733900000.123456 --mark completed

@@ -128,9 +128,15 @@ impl AppConfig {
         let user_home = env.home.as_deref();
         let slack_home = match env.slack_home.as_deref() {
             Some(p) => expand_tilde_path(p, user_home)?,
-            None => user_home
-                .map(|h| h.join(".slack"))
-                .unwrap_or_else(|| PathBuf::from("/tmp/.slack")),
+            None => match user_home {
+                Some(h) => h.join(".slack"),
+                None => {
+                    return Err(SlackError::usage(
+                        "cannot determine config directory: neither HOME nor SLACK_HOME is set",
+                        Some("Set HOME or SLACK_HOME.".into()),
+                    ));
+                }
+            },
         };
 
         let explicit_config = env.slack_config.is_some();
@@ -156,8 +162,9 @@ impl AppConfig {
             slack_home.join(".cache").join("slack")
         } else {
             user_home
-                .map(|h| h.join(".cache").join("slack"))
-                .unwrap_or_else(|| PathBuf::from("/tmp/.cache/slack"))
+                .expect("user_home is Some when slack_home is None")
+                .join(".cache")
+                .join("slack")
         };
         let cache_dir = if let Some(override_dir) = env.slack_cache_dir.as_deref() {
             expand_tilde_path(override_dir, user_home)?
@@ -412,10 +419,9 @@ allow_channels = "!C01GEN"
         fs::write(&path, "[defaults]\nmax_file_bytes = 0\n").unwrap();
         assert_eq!(AppConfig::load_from_env(&env).unwrap_err().code, 2);
 
-        // Missing HOME and SLACK_HOME falls back cleanly to /tmp/.slack without erroring
-        let no_home = AppConfig::load_from_env(&ConfigEnv::default()).unwrap();
-        assert_eq!(no_home.paths.slack_home, PathBuf::from("/tmp/.slack"));
-        assert_eq!(no_home.paths.cache_dir, PathBuf::from("/tmp/.cache/slack"));
+        // Missing HOME and SLACK_HOME returns a Usage error instead of falling back to /tmp
+        let no_home_err = AppConfig::load_from_env(&ConfigEnv::default()).unwrap_err();
+        assert_eq!(no_home_err.code, 2);
 
         // Tilde expansion without HOME returns Usage error
         let bad_tilde = ConfigEnv {

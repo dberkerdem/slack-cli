@@ -177,23 +177,16 @@ impl SlackClient {
         let mut oldest_owned = opts.since.map(str::to_string);
         let mut latest_owned = opts.until.map(str::to_string);
 
-        let slack_limit: usize = if opts.cursor.is_some() {
-            match parse_limit_or_duration(opts.limit, now_unix_secs()) {
-                Ok(HistoryLimit::Count(n)) => n,
-                _ => 50,
-            }
-        } else {
-            match parse_limit_or_duration(opts.limit, now_unix_secs())? {
-                HistoryLimit::Count(n) => n,
-                HistoryLimit::Duration { oldest, latest } => {
-                    if oldest_owned.is_none() {
-                        oldest_owned = Some(oldest);
-                    }
-                    if latest_owned.is_none() {
-                        latest_owned = Some(latest);
-                    }
-                    100
+        let slack_limit: usize = match parse_limit_or_duration(opts.limit, now_unix_secs())? {
+            HistoryLimit::Count(n) => n,
+            HistoryLimit::Duration { oldest, latest } => {
+                if oldest_owned.is_none() {
+                    oldest_owned = Some(oldest);
                 }
+                if latest_owned.is_none() {
+                    latest_owned = Some(latest);
+                }
+                100
             }
         };
 
@@ -270,23 +263,16 @@ impl SlackClient {
         let mut oldest_owned = opts.since.map(str::to_string);
         let mut latest_owned = opts.until.map(str::to_string);
 
-        let slack_limit: usize = if opts.cursor.is_some() {
-            match parse_limit_or_duration(opts.limit, now_unix_secs()) {
-                Ok(HistoryLimit::Count(n)) => n,
-                _ => 100,
-            }
-        } else {
-            match parse_limit_or_duration(opts.limit, now_unix_secs())? {
-                HistoryLimit::Count(n) => n,
-                HistoryLimit::Duration { oldest, latest } => {
-                    if oldest_owned.is_none() {
-                        oldest_owned = Some(oldest);
-                    }
-                    if latest_owned.is_none() {
-                        latest_owned = Some(latest);
-                    }
-                    100
+        let slack_limit: usize = match parse_limit_or_duration(opts.limit, now_unix_secs())? {
+            HistoryLimit::Count(n) => n,
+            HistoryLimit::Duration { oldest, latest } => {
+                if oldest_owned.is_none() {
+                    oldest_owned = Some(oldest);
                 }
+                if latest_owned.is_none() {
+                    latest_owned = Some(latest);
+                }
+                100
             }
         };
 

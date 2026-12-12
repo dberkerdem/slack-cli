@@ -180,6 +180,8 @@ pub struct SendResult {
     pub thread_ts: Option<String>,
     pub unfurl: bool,
     pub marked_read: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mark_read_error: Option<String>,
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Value>,

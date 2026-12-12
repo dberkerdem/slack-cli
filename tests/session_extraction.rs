@@ -382,12 +382,12 @@ fn discover_and_select_sessions_end_to_end() {
     .unwrap();
     assert_eq!(sessions2[0].cookie, "xoxd-plain");
 
-    // All tokens fail auth.test (or unreachable endpoint).
+    // Unreachable endpoint reports network error (code 1), not auth error (code 3).
     assert_eq!(
         discover_sessions_in(&slack_root, "http://127.0.0.1:1/api", &ok_kc, 1_700_000_000)
             .unwrap_err()
             .code,
-        3
+        1
     );
 
     // select_session_from coverage.
@@ -410,10 +410,14 @@ fn discover_and_select_sessions_end_to_end() {
         url: "https://b.slack.com/".into(),
     };
     assert_eq!(
-        select_session_from(vec![s1.clone(), s2.clone()], None)
-            .unwrap()
-            .team_id,
+        select_session_from(vec![s1.clone()], None).unwrap().team_id,
         "T01"
+    );
+    assert_eq!(
+        select_session_from(vec![s1.clone(), s2.clone()], None)
+            .unwrap_err()
+            .code,
+        2
     );
     assert_eq!(
         select_session_from(vec![s1.clone(), s2.clone()], Some("t02"))
@@ -525,7 +529,7 @@ fn discover_and_select_sessions_end_to_end() {
         .env_remove("HOME")
         .output()
         .unwrap();
-    assert_eq!(no_home.status.code(), Some(3));
+    assert_eq!(no_home.status.code(), Some(2));
 
     let empty_home = tmp.path.join("empty_home");
     fs::create_dir_all(&empty_home).unwrap();

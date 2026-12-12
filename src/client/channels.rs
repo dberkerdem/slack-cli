@@ -31,7 +31,7 @@ impl SlackClient {
 
         let mut channels = Vec::new();
         let mut cursor = String::new();
-        for _ in 0..20 {
+        for _ in 0..200 {
             let mut params = vec![
                 ("types", all_types),
                 ("exclude_archived", "true"),

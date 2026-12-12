@@ -140,19 +140,20 @@ slack whoami
 slack doctor
 slack schema
 slack config init | show | path
+slack cache clear
 
 # Channels (joined by default; --all for workspace)
 slack channels --filter eng
 slack channels --all --dms --sort popularity --limit 50
 
-# History & threads (ID, #channel, @user, or Slack permalink)
-slack history #general --since 24h --limit 30
+# History & threads (ID, '#channel', @user, or Slack permalink)
+slack history '#general' --since 24h --limit 30
 slack history @alice --limit 7d --include-activity
 slack thread "https://acme.slack.com/archives/C01234567/p1733900000123456"
-slack thread #general 1733900000.123456 --limit 50
+slack thread '#general' 1733900000.123456 --limit 50
 
 # Search (supports filters, relative dates, pagination, or permalink lookup)
-slack search "release notes" --channel #general --after "7 days ago" --sort timestamp --limit 15
+slack search "release notes" --channel '#general' --after "7 days ago" --sort timestamp --limit 15
 slack search --from @alice --threads-only --on today
 
 # Unreads (prioritized: dm > group_dm > partner > internal; skips muted by default)
@@ -173,18 +174,18 @@ slack usergroups me
 
 ```bash
 # Preview a message safely (works even under --read-only)
-slack send #general "Deploy complete" --dry-run
+slack send '#general' "Deploy complete" --dry-run
 
 # Post a message (requires BOTH --allow-write and --yes)
-slack --allow-write send #general "Deploy complete" --yes
-slack --allow-write send #general "Thread reply" --thread-ts 1733900000.123456 --yes
+slack --allow-write send '#general' "Deploy complete" --yes
+slack --allow-write send '#general' "Thread reply" --thread-ts 1733900000.123456 --yes
 
 # Reactions, read cursor, and channel membership
 slack --allow-write react <permalink-or-channel> [ts] thumbsup
 slack --allow-write unreact <permalink-or-channel> [ts] thumbsup
-slack --allow-write mark #general [ts]
-slack --allow-write join #public-channel
-slack --allow-write leave #channel
+slack --allow-write mark '#general' [ts]
+slack --allow-write join '#public-channel'
+slack --allow-write leave '#channel'
 
 # Save for Later & Usergroups
 slack --allow-write saved update C01234567 1733900000.123456 --mark completed

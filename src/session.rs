@@ -316,22 +316,55 @@ pub fn decrypt_cookie_with_password(
         .map_err(|_| SlackError::auth("decrypted Slack cookie is not valid UTF-8", None))
 }
 
-fn auth_test(
-    client: &Client,
-    api_base: &str,
-    token: &str,
-    cookie: &str,
-) -> Option<serde_json::Value> {
+enum AuthTestOutcome {
+    Ok(serde_json::Value),
+    AuthFailed,
+    RateLimited(u64),
+    NetworkError(String),
+}
+
+fn auth_test(client: &Client, api_base: &str, token: &str, cookie: &str) -> AuthTestOutcome {
     let url = format!("{}/auth.test", api_base.trim_end_matches('/'));
-    let resp = client
+    let resp = match client
         .post(url)
         .header("Authorization", format!("Bearer {token}"))
         .header("Cookie", format!("d={cookie}"))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body("")
         .send()
-        .ok()?;
-    resp.json::<serde_json::Value>().ok()
+    {
+        Ok(r) => r,
+        Err(e) => return AuthTestOutcome::NetworkError(format!("auth.test network error: {e}")),
+    };
+    let status = resp.status();
+    if status.as_u16() == 429 {
+        let retry = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(5);
+        return AuthTestOutcome::RateLimited(retry);
+    }
+    if !status.is_success() {
+        return AuthTestOutcome::NetworkError(format!(
+            "auth.test returned HTTP {}",
+            status.as_u16()
+        ));
+    }
+    let val = match resp.json::<serde_json::Value>() {
+        Ok(v) => v,
+        Err(e) => {
+            return AuthTestOutcome::NetworkError(format!("auth.test JSON decode error: {e}"));
+        }
+    };
+    if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        AuthTestOutcome::Ok(val)
+    } else if val.get("error").and_then(|v| v.as_str()) == Some("ratelimited") {
+        AuthTestOutcome::RateLimited(5)
+    } else {
+        AuthTestOutcome::AuthFailed
+    }
 }
 
 pub fn discover_sessions_in(
@@ -367,17 +400,21 @@ pub fn discover_sessions_in_with_timeout(
 
     let client = build_http_client_with_timeout(timeout);
     let mut sessions: BTreeMap<(String, String), SlackSession> = BTreeMap::new();
+    let mut last_network_err: Option<String> = None;
+    let mut last_rate_limit: Option<u64> = None;
     for token in candidates {
-        let Some(identity) = auth_test(&client, api_base, &token, &cookie) else {
-            continue;
+        let identity = match auth_test(&client, api_base, &token, &cookie) {
+            AuthTestOutcome::Ok(v) => v,
+            AuthTestOutcome::AuthFailed => continue,
+            AuthTestOutcome::RateLimited(retry) => {
+                last_rate_limit = Some(retry);
+                continue;
+            }
+            AuthTestOutcome::NetworkError(msg) => {
+                last_network_err = Some(msg);
+                continue;
+            }
         };
-        if !identity
-            .get("ok")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            continue;
-        }
         let Some(team_id) = identity.get("team_id").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -409,6 +446,14 @@ pub fn discover_sessions_in_with_timeout(
             });
     }
     if sessions.is_empty() {
+        if let Some(retry) = last_rate_limit {
+            return Err(SlackError::rate_limited(retry));
+        }
+        if let Some(msg) = last_network_err {
+            return Err(SlackError::general(format!(
+                "could not verify Slack session due to network error: {msg}"
+            )));
+        }
         return Err(SlackError::auth(
             "found local Slack tokens but none passed auth.test",
             Some("Reopen Slack desktop app to refresh your session.".into()),
@@ -432,6 +477,18 @@ pub fn select_session_from(
                     Some("Run 'slack whoami' to list signed-in workspaces.".into()),
                 )
             })
+    } else if sessions.len() > 1 {
+        let names: Vec<String> = sessions
+            .iter()
+            .map(|s| format!("{} ({})", s.team, s.team_id))
+            .collect();
+        Err(SlackError::usage(
+            format!(
+                "multiple Slack workspaces are signed in: {}",
+                names.join(", ")
+            ),
+            Some("Pass --team <team-id-or-name> or set defaults.team in slack.toml.".into()),
+        ))
     } else {
         sessions.into_iter().next().ok_or_else(|| {
             SlackError::auth(

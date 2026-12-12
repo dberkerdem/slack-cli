@@ -379,8 +379,20 @@ pub enum Commands {
     /// Check config, cache, Slack desktop storage, Keychain, and live session auth
     Doctor,
 
+    /// Manage local channel/user cache files
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommands,
+    },
+
     /// Print machine-readable JSON schema of commands, flags, safety policy, and exit codes
     Schema,
+}
+
+#[derive(Subcommand)]
+pub enum CacheCommands {
+    /// Remove all cached channel and user JSON files
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -633,6 +645,28 @@ pub fn execute_with_config(
                 serde_json::to_string_pretty(&schema_json()).unwrap()
             );
         }
+        Commands::Cache { action } => match action {
+            CacheCommands::Clear => {
+                let removed = crate::client::clear_cache(&cfg.paths.cache_dir)?;
+                if json_mode {
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "cache_dir": cfg.paths.cache_dir.display().to_string(),
+                            "removed": removed,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "cleared {removed} cache file(s) from {}",
+                        cfg.paths.cache_dir.display()
+                    );
+                }
+            }
+        },
         Commands::Config { action } => match action {
             ConfigCommands::Init => {
                 let (path, created) = cfg.init_config_file()?;

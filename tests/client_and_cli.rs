@@ -755,16 +755,19 @@ fn review_edge_cases_user_errors_search_fallback_and_content_subtypes() {
             _ => MockResponse::json(json!({"ok": true})),
         }
     });
-    for (uid, code) in [
+    for (case, (uid, code)) in [
         ("U99LIMITED", 4),
         ("U99EXPIRED", 3),
         ("U99NOBODY1", 5),
         ("U99NOUSER0", 5),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert_eq!(
             run_cmd(&factory, false, &["slack", "user", uid]).0,
             code,
-            "user={uid}"
+            "case {case}"
         );
     }
     // `users <UID>` treats not-found as an empty result but surfaces other errors.

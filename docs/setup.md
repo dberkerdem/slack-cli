@@ -96,7 +96,7 @@ export SLACK_HOME="$HOME/.slack"          # default: ~/.slack
 export SLACK_CONFIG="$HOME/.slack/slack.toml"
 ```
 
-Relative paths inside `[paths]` resolve against `SLACK_HOME`; `~/` resolves against `HOME`.
+Relative paths inside `[paths]` resolve against `SLACK_HOME`; `~/` resolves against `HOME`. When `SLACK_HOME` is set and `paths.cache_dir` / `SLACK_CACHE_DIR` are unset, the cache defaults to `$SLACK_HOME/.cache/slack` (otherwise `~/.cache/slack`).
 
 ## Agent Skill
 

@@ -64,7 +64,7 @@ Default config path is `~/.slack/slack.toml`. Relative paths in `[paths]` resolv
 
 ```toml
 [paths]
-# Directory for cached channel and user JSON files (overridden by SLACK_CACHE_DIR).
+# Directory for cached channel and user JSON files (default: ~/.cache/slack, or $SLACK_HOME/.cache/slack when SLACK_HOME is set; overridden by SLACK_CACHE_DIR).
 # cache_dir = "~/.cache/slack"
 
 # Optional custom path to the macOS Slack desktop app data directory (auto-detected if empty).
@@ -100,7 +100,7 @@ Default config path is `~/.slack/slack.toml`. Relative paths in `[paths]` resolv
 
 | Variable | Description |
 |---|---|
-| `SLACK_HOME` | Override config home directory (default `~/.slack`) |
+| `SLACK_HOME` | Override config home directory (default `~/.slack`; also moves default cache to `$SLACK_HOME/.cache/slack`) |
 | `SLACK_CONFIG` | Override config file path directly |
 | `SLACK_CACHE_DIR` | Override cache directory |
 | `SLACK_READ_ONLY` | Hard-lock read-only mode (`1` / `true`) |

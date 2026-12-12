@@ -152,9 +152,13 @@ impl AppConfig {
             (RawConfig::default(), false)
         };
 
-        let default_cache = user_home
-            .map(|h| h.join(".cache").join("slack"))
-            .unwrap_or_else(|| PathBuf::from("/tmp/.cache/slack"));
+        let default_cache = if env.slack_home.is_some() {
+            slack_home.join(".cache").join("slack")
+        } else {
+            user_home
+                .map(|h| h.join(".cache").join("slack"))
+                .unwrap_or_else(|| PathBuf::from("/tmp/.cache/slack"))
+        };
         let cache_dir = if let Some(override_dir) = env.slack_cache_dir.as_deref() {
             expand_tilde_path(override_dir, user_home)?
         } else if let Some(raw_cache) = raw
@@ -327,9 +331,20 @@ mod tests {
         let cfg = AppConfig::load_from_env(&env).unwrap();
         assert!(!cfg.config_loaded);
         assert_eq!(cfg.paths.config_file, slack_home.join("slack.toml"));
-        assert_eq!(cfg.paths.cache_dir, home.join(".cache/slack"));
+        assert_eq!(cfg.paths.cache_dir, slack_home.join(".cache/slack"));
         assert_eq!(cfg.defaults.channel_cache_ttl_secs, 900);
         assert!(!cfg.defaults.read_only);
+
+        // Without SLACK_HOME, cache_dir defaults to $HOME/.cache/slack
+        let home_only = ConfigEnv {
+            home: Some(home.clone()),
+            slack_home: None,
+            slack_config: None,
+            slack_cache_dir: None,
+        };
+        let home_cfg = AppConfig::load_from_env(&home_only).unwrap();
+        assert_eq!(home_cfg.paths.slack_home, home.join(".slack"));
+        assert_eq!(home_cfg.paths.cache_dir, home.join(".cache/slack"));
 
         // Init starter config
         let (path, created) = cfg.init_config_file().unwrap();

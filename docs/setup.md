@@ -100,4 +100,23 @@ Relative paths inside `[paths]` resolve against `SLACK_HOME`; `~/` resolves agai
 
 ## Agent Skill
 
-The repository includes an agent skill definition at `skills/slack/SKILL.md` (also bundled in each release tarball). Symlink `skills/slack` into your agent's skills directory if your agent supports `SKILL.md`.
+The repository includes an agent skill at `skills/slack/SKILL.md` (also bundled in each release tarball).
+
+Install directly from GitHub using the [skills CLI](https://skills.sh) (works with Claude Code, Codex, Cursor, omp, and other `SKILL.md`-compatible agents):
+
+```bash
+npx skills add https://github.com/dberkerdem/slack-cli --skill slack
+```
+
+Or symlink from a local clone or extracted release archive:
+
+```bash
+# Claude Code
+mkdir -p ~/.claude/skills && ln -sfn "$PWD/skills/slack" ~/.claude/skills/slack
+
+# Codex
+mkdir -p ~/.codex/skills && ln -sfn "$PWD/skills/slack" ~/.codex/skills/slack
+
+# omp
+mkdir -p ~/.omp/agent/skills && ln -sfn "$PWD/skills/slack" ~/.omp/agent/skills/slack
+```

@@ -78,17 +78,35 @@ Default config path is `~/.slack/slack.toml`. Relative paths in `[paths]` resolv
 
 ```toml
 [paths]
+# Directory for cached channel and user JSON files (overridden by SLACK_CACHE_DIR).
 # cache_dir = "~/.cache/slack"
+
+# Optional custom path to the macOS Slack desktop app data directory (auto-detected if empty).
 # slack_data_dir = ""
 
 [defaults]
+# Default workspace team ID or name when signed into multiple Slack workspaces.
 # team = ""
+
+# How long (in seconds) cached channel lists stay fresh before re-fetching (default: 15 min).
 # channel_cache_ttl_secs = 900
+
+# How long (in seconds) cached user profiles stay fresh before re-fetching (default: 24 h).
 # user_cache_ttl_secs = 86400
+
+# Maximum file size (in bytes) that `slack download` will fetch (default: 5 MiB).
 # max_file_bytes = 5242880
+
+# Number of automatic retries on Slack HTTP 429 rate-limit responses.
 # max_retries = 2
+
+# Per-request HTTP timeout in seconds.
 # http_timeout_secs = 20
+
+# Set true to hard-lock read-only mode (blocks all writes even if --allow-write is passed).
 # read_only = false
+
+# Restrict write commands to specific channel IDs ("C1,C2") or block specific ones ("!C1,!C2").
 # allow_channels = ""
 ```
 
@@ -102,7 +120,30 @@ Default config path is `~/.slack/slack.toml`. Relative paths in `[paths]` resolv
 | `SLACK_READ_ONLY` | Hard-lock read-only mode (`1` / `true`) |
 | `SLACK_ALLOW_WRITE` | Enable mutating commands (`1` / `true`) |
 | `SLACK_ALLOWED_CHANNELS` | Write channel allowlist (`C1,C2`) or denylist (`!C1,!C2`) |
-| `SLACK_REPORT_FILE` | Optional JSON report path for `slack doctor` (also `--report-file`) |
+| `SLACK_REPORT_FILE` | Optional path where `slack doctor` writes a JSON health summary for schedulers (also `--report-file`) |
+
+## Agent Skill
+
+The repo ships an agent skill at `skills/slack/SKILL.md` so coding agents know all commands, safety gates, and exit codes.
+
+Install directly from GitHub with the [skills CLI](https://skills.sh) (supports Claude Code, Codex, Cursor, omp, and other agents):
+
+```bash
+npx skills add https://github.com/dberkerdem/slack-cli --skill slack
+```
+
+Or symlink it manually from a local clone:
+
+```bash
+# Claude Code
+mkdir -p ~/.claude/skills && ln -sfn "$PWD/skills/slack" ~/.claude/skills/slack
+
+# Codex
+mkdir -p ~/.codex/skills && ln -sfn "$PWD/skills/slack" ~/.codex/skills/slack
+
+# omp
+mkdir -p ~/.omp/agent/skills && ln -sfn "$PWD/skills/slack" ~/.omp/agent/skills/slack
+```
 
 ## Usage
 

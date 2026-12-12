@@ -42,12 +42,21 @@ flowchart LR
 
 ## Install
 
-```bash
-git clone https://github.com/dberkerdem/slack-cli.git
-cd slack-cli
-cargo build --release
-ln -sfn "$PWD/target/release/slack" ~/.local/bin/slack
-```
+See the full [Setup Guide](docs/setup.md) for prebuilt binaries, checksum verification, Gatekeeper notes, Cargo install, local builds, and Keychain setup.
+
+- **Prebuilt macOS binary (Apple Silicon & Intel):** Download from [GitHub Releases](https://github.com/dberkerdem/slack-cli/releases) (see [Setup Guide](docs/setup.md#option-1-prebuilt-binary-github-releases)).
+- **Cargo:**
+  ```bash
+  cargo install --git https://github.com/dberkerdem/slack-cli --locked
+  ```
+- **Build locally from source:**
+  ```bash
+  git clone https://github.com/dberkerdem/slack-cli.git
+  cd slack-cli
+  cargo build --release --locked
+  ln -sfn "$PWD/target/release/slack" ~/.local/bin/slack
+  ```
+- **Homebrew:** Not published yet; use a prebuilt release binary or `cargo install --git`.
 
 Verify your local session and setup:
 

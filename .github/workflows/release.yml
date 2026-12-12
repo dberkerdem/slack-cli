@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and Publish macOS Release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $PKG_VER" >&2
+            exit 1
+          fi
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build and package macOS binaries
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$TARGET"
+            STAGE="dist/slack-${TAG}-${TARGET}"
+            mkdir -p "$STAGE/skills/slack"
+            cp "target/${TARGET}/release/slack" "$STAGE/slack"
+            cp LICENSE README.md "$STAGE/"
+            cp skills/slack/SKILL.md "$STAGE/skills/slack/SKILL.md"
+            tar -C dist -czf "dist/slack-${TAG}-${TARGET}.tar.gz" "slack-${TAG}-${TARGET}"
+            rm -rf "$STAGE"
+          done
+          (cd dist && shasum -a 256 slack-*.tar.gz > SHA256SUMS.txt)
+          ls -la dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3.0.5
+        with:
+          generate_release_notes: true
+          files: |
+            dist/slack-*.tar.gz
+            dist/SHA256SUMS.txt

@@ -5,7 +5,6 @@ use serde::Serialize;
 
 use crate::config::AppConfig;
 use crate::policy::WritePolicy;
-use crate::report::{ReportItem, TaskReport};
 use crate::session::{KeychainSource, SlackSession, slack_data_root_from};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -48,40 +47,6 @@ impl DoctorReport {
             error_count,
             warn_count,
             checks,
-        }
-    }
-
-    pub fn to_task_report(&self) -> TaskReport {
-        let status = if self.error_count > 0 {
-            "error"
-        } else if self.warn_count > 0 {
-            "warn"
-        } else {
-            "ok"
-        };
-        let summary = format!(
-            "slack doctor: {} ok, {} warn, {} error",
-            self.checks.len() - self.error_count - self.warn_count,
-            self.warn_count,
-            self.error_count,
-        );
-        let items = self
-            .checks
-            .iter()
-            .map(|c| ReportItem {
-                label: c.name.clone(),
-                value: c.detail.clone(),
-                level: match c.status {
-                    CheckStatus::Ok => "info".into(),
-                    CheckStatus::Warn => "warn".into(),
-                    CheckStatus::Error => "error".into(),
-                },
-            })
-            .collect();
-        TaskReport {
-            status: status.into(),
-            summary,
-            items,
         }
     }
 }
@@ -295,7 +260,6 @@ mod tests {
         assert!(report.ok);
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warn_count, 0);
-        assert_eq!(report.to_task_report().status, "ok");
 
         // Missing Cookies DB produces a warning
         let _ = fs::remove_file(slack_dir.join("Cookies"));
@@ -316,7 +280,6 @@ mod tests {
         );
         assert!(warn_rep.ok);
         assert_eq!(warn_rep.warn_count, 1);
-        assert_eq!(warn_rep.to_task_report().status, "warn");
 
         // Missing keychain & failed session produce errors
         let bad_kc = KeychainSource {
@@ -332,7 +295,6 @@ mod tests {
         );
         assert!(!err_rep.ok);
         assert!(err_rep.error_count >= 2);
-        assert_eq!(err_rep.to_task_report().status, "error");
 
         let _ = fs::remove_dir_all(&root);
     }

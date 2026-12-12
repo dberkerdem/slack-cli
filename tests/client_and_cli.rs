@@ -2458,21 +2458,16 @@ fn config_and_doctor_cli_end_to_end() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["config_loaded"], true);
 
-    // Doctor via binary subprocess with custom SLACK_HOME, HOME, and SLACK_REPORT_FILE
+    // Doctor via binary subprocess with custom SLACK_HOME and HOME
     let bin = env!("CARGO_BIN_EXE_slack");
-    let report_path = tmp.path.join("doctor-report.json");
     let doc_out = Command::new(bin)
         .args(["doctor", "--text"])
         .env("HOME", &home)
         .env("SLACK_HOME", &slack_home)
-        .env("SLACK_REPORT_FILE", &report_path)
         .output()
         .unwrap();
-    // No real xoxc tokens in fake slack_dir => doctor exits 1 and still writes SLACK_REPORT_FILE
+    // No real xoxc tokens in fake slack_dir => doctor exits 1
     assert_eq!(doc_out.status.code(), Some(1));
-    assert!(report_path.is_file());
-    let rep_json: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
-    assert_eq!(rep_json["status"], "error");
 
     // Doctor with TestFactory (live session mocked OK) in JSON and text modes
     let cfg_with_slack = slack::config::AppConfig {

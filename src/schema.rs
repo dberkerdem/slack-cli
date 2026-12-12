@@ -143,7 +143,7 @@ pub fn schema_json() -> Value {
                 "name": "doctor",
                 "mutating": false,
                 "usage": "slack doctor",
-                "description": "Check config, cache directory, Slack desktop storage, Keychain tool, live session auth, and write policy (writes JSON report when --report-file or SLACK_REPORT_FILE is set)."
+                "description": "Check config, cache directory, Slack desktop storage, Keychain tool, live session auth, and write policy."
             },
             {
                 "name": "schema",

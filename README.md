@@ -106,7 +106,6 @@ Default config path is `~/.slack/slack.toml`. Relative paths in `[paths]` resolv
 | `SLACK_READ_ONLY` | Hard-lock read-only mode (`1` / `true`) |
 | `SLACK_ALLOW_WRITE` | Enable mutating commands (`1` / `true`) |
 | `SLACK_ALLOWED_CHANNELS` | Write channel allowlist (`C1,C2`) or denylist (`!C1,!C2`) |
-| `SLACK_REPORT_FILE` | Optional path where `slack doctor` writes a JSON health summary for schedulers (also `--report-file`) |
 
 ## Agent Skill
 

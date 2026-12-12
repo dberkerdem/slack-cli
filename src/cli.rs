@@ -16,7 +16,6 @@ use crate::doctor::{self, CheckStatus};
 use crate::error::{Result, SlackError};
 use crate::format::{now_unix_secs, parse_permalink, parse_time_arg};
 use crate::policy::WritePolicy;
-use crate::report;
 use crate::schema::schema_json;
 use crate::session::{
     MACOS_SLACK_KEYCHAIN, SlackSession, discover_sessions, discover_sessions_with_root,
@@ -53,10 +52,6 @@ pub struct Cli {
     /// Channel ID allowlist ('C1,C2') or negated denylist ('!C1,!C2') for writes
     #[arg(long, global = true)]
     pub allow_channels: Option<String>,
-
-    /// Optional path to write a structured JSON task report (fallback: SLACK_REPORT_FILE)
-    #[arg(long, global = true)]
-    pub report_file: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -716,10 +711,6 @@ pub fn execute_with_config(
                 user_home.as_deref(),
                 &MACOS_SLACK_KEYCHAIN,
                 sessions_res,
-            );
-            let _ = report::write_report_if_configured(
-                cli.report_file.as_deref(),
-                &report.to_task_report(),
             );
             if json_mode {
                 let _ = writeln!(out, "{}", serde_json::to_string_pretty(&report).unwrap());

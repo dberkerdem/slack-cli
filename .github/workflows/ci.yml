@@ -44,7 +44,13 @@ jobs:
           BINS=()
           while IFS= read -r bin; do
             BINS+=(--object "$bin")
-          done < <(find "${COV_DIR}/target/debug/deps" -maxdepth 1 -type f -perm +111 ! -name "*.dSYM")
+          done < <(RUSTFLAGS="-C instrument-coverage" \
+            cargo test --locked --target-dir "${COV_DIR}/target" --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable')
+          if [ "${#BINS[@]}" -eq 0 ]; then
+            echo "No instrumented binaries found" >&2
+            exit 1
+          fi
           REPORT="$("${LLVM_BIN}/llvm-cov" report \
             --instr-profile="${COV_DIR}/slack.profdata" \
             --ignore-filename-regex='(/.cargo/|/rustc/|/.rustup/|/tests/)' \

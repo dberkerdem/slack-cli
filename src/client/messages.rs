@@ -76,15 +76,15 @@ impl SlackClient {
             }
         }
 
-        // Move channel_names_cache out without cloning so clean_slack_text can borrow it
+        // Move channel_meta_cache out without cloning so clean_slack_text can borrow it
         // while still allowing mutable user-cache lookups on `self`.
-        let chan_names = std::mem::take(&mut self.channel_names_cache);
+        let chan_meta = std::mem::take(&mut self.channel_meta_cache);
         let text = clean_slack_text(
             &raw_text,
             |uid| self.resolve_user_label(uid),
-            |cid| chan_names.get(cid).cloned(),
+            |cid| chan_meta.get(cid).map(|m| m.name.clone()),
         );
-        self.channel_names_cache = chan_names;
+        self.channel_meta_cache = chan_meta;
 
         let permalink = msg
             .get("permalink")
@@ -210,7 +210,7 @@ impl SlackClient {
     }
 
     pub fn history(&mut self, opts: HistoryOpts<'_>) -> Result<MessagePage> {
-        let (channel_id, channel_name) = self.resolve_channel(opts.channel)?;
+        let (channel_id, channel_name) = self.resolve_readable(opts.channel)?;
         let mut oldest_owned = opts.since.map(str::to_string);
         let mut latest_owned = opts.until.map(str::to_string);
 
@@ -296,7 +296,7 @@ impl SlackClient {
     }
 
     pub fn thread(&mut self, opts: ThreadOpts<'_>) -> Result<MessagePage> {
-        let (channel_id, channel_name) = self.resolve_channel(opts.channel)?;
+        let (channel_id, channel_name) = self.resolve_readable(opts.channel)?;
         let mut oldest_owned = opts.since.map(str::to_string);
         let mut latest_owned = opts.until.map(str::to_string);
 
@@ -371,7 +371,7 @@ impl SlackClient {
         if let Some(q) = opts.query.map(str::trim)
             && let Some((ch_id, msg_ts, parent_ts)) = parse_permalink(q)
         {
-            let (_, ch_name) = self.resolve_channel(&ch_id)?;
+            let (_, ch_name) = self.resolve_readable(&ch_id)?;
             let msgs = self.fetch_single_message(
                 &ch_id,
                 ch_name.as_deref(),
@@ -383,6 +383,7 @@ impl SlackClient {
             return Ok(SearchPage {
                 total: msgs.len() as u64,
                 returned: msgs.len(),
+                hidden_by_read_policy: 0,
                 next_cursor: None,
                 messages: msgs,
             });
@@ -396,6 +397,7 @@ impl SlackClient {
             let filter = self.search_in_filter(ch)?;
             extra_filters.push(("in", filter));
         } else if let Some(dm) = opts.dm {
+            self.read_policy.check_dm(dm)?;
             let u = self.resolve_user_id_for_search(dm);
             extra_filters.push(("in", u));
         }
@@ -464,12 +466,40 @@ impl SlackClient {
             .unwrap_or_default();
 
         let mut out = Vec::with_capacity(matches.len());
+        let mut hidden = 0usize;
         for m in &matches {
-            let ch_id = m
-                .pointer("/channel/id")
+            let ch = m.get("channel");
+            let ch_id = ch
+                .and_then(|c| c.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let ch_name = m.pointer("/channel/name").and_then(Value::as_str);
+            let ch_name = ch.and_then(|c| c.get("name")).and_then(Value::as_str);
+            let is_im = ch
+                .and_then(|c| c.get("is_im"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_mpim = ch
+                .and_then(|c| c.get("is_mpim"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let readable = if ch_id.starts_with('D') || is_im || is_mpim {
+                self.read_policy.allow_dms
+            } else if let (Some(private), Some(ext)) = (
+                ch.and_then(|c| c.get("is_private"))
+                    .and_then(Value::as_bool),
+                ch.and_then(|c| c.get("is_ext_shared"))
+                    .and_then(Value::as_bool),
+            ) {
+                self.read_policy
+                    .check_read(ch_id, ch_name, false, private, ext)
+                    .is_ok()
+            } else {
+                self.check_readable(ch_id).is_ok()
+            };
+            if !readable {
+                hidden += 1;
+                continue;
+            }
             if let Some(clean) = self.normalize_message(m, ch_id, ch_name, opts.raw) {
                 out.push(clean);
             }
@@ -478,6 +508,7 @@ impl SlackClient {
         Ok(SearchPage {
             total,
             returned: out.len(),
+            hidden_by_read_policy: hidden,
             next_cursor,
             messages: out,
         })

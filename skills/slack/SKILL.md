@@ -9,7 +9,7 @@ description: Local Slack CLI (`slack`) with full `slack-mcp-server` parity and s
 
 Run `slack schema` for the machine-readable schema of all commands, flags, write-safety rules, and exit codes.
 
-All directory paths (`cache_dir`, `slack_data_dir`) and defaults (`team`, cache TTLs, `max_file_bytes`, `max_retries`, `http_timeout_secs`, `read_only`, `allow_channels`) are configurable via `~/.slack/slack.toml` (overridable with `SLACK_HOME` / `SLACK_CONFIG`).
+All directory paths (`cache_dir`, `slack_data_dir`), defaults (`team`, cache TTLs, `max_file_bytes`, `max_retries`, `http_timeout_secs`, `read_only`, `allow_channels`), and `[read_access]` read guards (`allow_dms`, `private_channels`, `external_channels`) are configurable via `~/.slack/slack.toml` (overridable with `SLACK_HOME` / `SLACK_CONFIG`).
 
 ## Write Safety (Defense in Depth)
 
@@ -18,6 +18,14 @@ All directory paths (`cache_dir`, `slack_data_dir`) and defaults (`team`, cache 
 - `--allow-write` (or `SLACK_ALLOW_WRITE=1`) is required for any mutating command (`send`, `react`, `unreact`, `mark`, `join`, `leave`, `saved update`, `saved clear-completed`, `usergroups create/update/set-members/join/leave`).
 - `--allow-channels` (or `SLACK_ALLOWED_CHANNELS`) restricts channel-targeted writes via whitelist (`C1,C2`) or negated denylist (`!C1,!C2`).
 - `slack send` additionally requires per-invocation `--yes` to actually post. Use `slack send --dry-run` (works even under `--read-only`) to resolve the target and preview the exact payload without calling `chat.postMessage`.
+
+## Read Safety
+
+- **DMs and group DMs (`im`, `mpim`)** are blocked by default. Enable with `--allow-dms`, `SLACK_ALLOW_DMS=1`, or `read_access.allow_dms = true` in `slack.toml`. Never pass `--allow-dms` unless the user asked to read DMs.
+- **Private channels** are blocked by default (`[]`). Allow in `slack.toml` under `read_access.private_channels` using `"*"` or full-name regexes (config only, no flag or env var).
+- **External (Slack Connect) channels** are blocked by default (`[]`). Allow in `slack.toml` under `read_access.external_channels` using the same syntax (config only). A channel that is both private and external must match both lists.
+- Directly targeted blocked reads (`history`, `thread`, `search <permalink>`, `search --dm`, `download`) exit with code `7` before fetching message bodies or file bytes.
+- Aggregate reads (`search`, `unreads`, `saved list`) omit blocked items and report `hidden_by_read_policy` (omitted when `0`). `slack channels` still lists channel names/metadata.
 
 ## Read Commands
 
@@ -35,7 +43,7 @@ slack channels --all --dms --sort popularity --limit 50
 # History & threads (accepts C/G/D ID, #channel-name, @username, or Slack permalink)
 # --limit accepts a count (1..200) or duration (1d, 7d, 1w, 1m)
 slack history '#infra' --since 24h --limit 30
-slack history @mike --limit 7d --include-activity
+slack --allow-dms history @mike --limit 7d --include-activity
 slack thread "https://<workspace>.slack.com/archives/C.../p..."
 slack thread '#infra' 1733900000.123456 --limit 50
 
@@ -46,7 +54,7 @@ slack search "https://<workspace>.slack.com/archives/C.../p..."
 
 # Unreads (priority: dm > group_dm > partner > internal; skips muted unless --include-muted)
 slack unreads
-slack unreads --summary --mentions-only --types dm
+slack --allow-dms unreads --summary --mentions-only --types dm
 
 # Users & file downloads
 slack user U01234567
@@ -98,3 +106,4 @@ slack --allow-write usergroups leave S01234567
 - `4`: rate limited
 - `5`: resource not found
 - `6`: write blocked by safety policy (`--read-only`, missing `--allow-write`, missing `--yes`, or channel allowlist)
+- `7`: read blocked by read policy (DM, private channel, or external channel not allowed)

@@ -2,14 +2,15 @@ mod common;
 
 use common::{MockSlackServer, TempDir, TestFactory};
 use serde_json::{Value, json};
-use slack::cli::run_cli;
+use slack::cli::run_cli_with_env;
 use slack::policy::{WritePolicy, is_truthy, validate_channel_rule};
 
 fn run_args(factory: &TestFactory, args: &[&str]) -> (u8, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let os_args = args.iter().map(std::ffi::OsString::from).collect();
-    let code = run_cli(os_args, false, factory, &mut out, &mut err);
+    let env = common::config_env(&factory.cache_dir, common::OPEN_READ_TOML);
+    let code = run_cli_with_env(os_args, false, &env, factory, &mut out, &mut err);
     (
         code,
         String::from_utf8(out).unwrap(),

@@ -98,6 +98,15 @@ export SLACK_CONFIG="$HOME/.slack/slack.toml"
 
 Relative paths inside `[paths]` resolve against `SLACK_HOME`; `~/` resolves against `HOME`. When `SLACK_HOME` is set and `paths.cache_dir` / `SLACK_CACHE_DIR` are unset, the cache defaults to `$SLACK_HOME/.cache/slack` (otherwise `~/.cache/slack`).
 
+Reading DMs, private channels, and external (Slack Connect) channels is blocked by default. Configure allowlists under `[read_access]` in `~/.slack/slack.toml` (see [Read Guards](../README.md#read-guards) for full matching rules):
+
+```toml
+[read_access]
+allow_dms = false
+private_channels = ["team-infra", "proj-.*"]
+external_channels = []
+```
+
 ## Agent Skill
 
 The repository includes an agent skill at `skills/slack/SKILL.md` (also bundled in each release tarball).

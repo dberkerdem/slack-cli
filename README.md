@@ -18,6 +18,10 @@ A fast, agent-friendly local Slack CLI written in Rust. It uses your local macOS
   - `--read-only` (or `SLACK_READ_ONLY=1` or `read_only = true` in config) hard-locks read-only mode and overrides `--allow-write`.
   - `--allow-channels` (or `SLACK_ALLOWED_CHANNELS`) restricts writes with an allowlist (`C1,C2`) or denylist (`!C1,!C2`).
   - `slack send` additionally requires `--yes` per invocation; `--dry-run` previews without posting.
+- **Read guards (off by default):**
+  - **DMs and group DMs** are blocked by default; enable with `--allow-dms`, `SLACK_ALLOW_DMS=1`, or `read_access.allow_dms = true`.
+  - **Private channels** are blocked by default; allow by name, regex, or `"*"` in `read_access.private_channels` in `slack.toml`.
+  - **External (Slack Connect) channels** are blocked by default; allow by name, regex, or `"*"` in `read_access.external_channels` in `slack.toml`.
 - **Configurable paths and defaults:** Managed via `~/.slack/slack.toml` (overridable with `SLACK_HOME` or `SLACK_CONFIG`).
 
 ## Requirements
@@ -94,6 +98,16 @@ Default config path is `~/.slack/slack.toml`. Relative paths in `[paths]` resolv
 
 # Restrict write commands to specific channel IDs ("C1,C2") or block specific ones ("!C1,!C2").
 # allow_channels = ""
+
+[read_access]
+# Allow reading DMs and group DMs (also --allow-dms or SLACK_ALLOW_DMS=1).
+# allow_dms = false
+
+# Private channel names allowed for reading: ["*"] for all, exact names, or full-name regexes.
+# private_channels = []
+
+# External (Slack Connect) channel names allowed for reading: same syntax as private_channels.
+# external_channels = []
 ```
 
 ### Environment Variables
@@ -106,6 +120,46 @@ Default config path is `~/.slack/slack.toml`. Relative paths in `[paths]` resolv
 | `SLACK_READ_ONLY` | Hard-lock read-only mode (`1` / `true`) |
 | `SLACK_ALLOW_WRITE` | Enable mutating commands (`1` / `true`) |
 | `SLACK_ALLOWED_CHANNELS` | Write channel allowlist (`C1,C2`) or denylist (`!C1,!C2`) |
+| `SLACK_ALLOW_DMS` | Allow reading DMs and group DMs (`1` / `true`) |
+
+### Read Guards
+
+Reading DMs, private channels, and external (Slack Connect) channels is blocked by default.
+
+| Guard | Default | How to allow |
+|---|---|---|
+| DMs and group DMs (`im`, `mpim`) | Blocked | `--allow-dms`, `SLACK_ALLOW_DMS=1`, or `read_access.allow_dms = true` |
+| Private channels | Blocked (`[]`) | `read_access.private_channels` in `slack.toml` (config only) |
+| External (Slack Connect) channels | Blocked (`[]`) | `read_access.external_channels` in `slack.toml` (config only) |
+
+Entry rules for `private_channels` and `external_channels`:
+- `"*"` allows all channels in that class.
+- Any other entry is compiled as a full-name case-sensitive regex (`^(?:ENTRY)$`), with one optional leading `#` stripped. So `"infra"` matches only `infra`; use `"infra-.*"` for a prefix.
+- Invalid regex syntax exits with code `2` on every command.
+- A channel that is both private and external must match both lists.
+- Group DMs (`mpim`) follow the DM switch, not `private_channels`.
+
+Covered commands:
+- **Directly targeted reads** (`history`, `thread`, `search <permalink>`, `search --dm`, `download`) exit with code `7` before fetching message bodies or file bytes.
+- **Aggregate reads** (`search`, `unreads`, `saved list`) drop blocked items and include `hidden_by_read_policy: <n>` in JSON (omitted when `0`) or `(<n> hidden by read policy)` in text output.
+- **Not covered:** `slack channels` (lists channel names/metadata only) and write commands (controlled by the write policy).
+
+```mermaid
+flowchart TD
+    A[read request for a conversation] --> B{DM or group DM?}
+    B -- yes --> C{--allow-dms, SLACK_ALLOW_DMS=1,<br/>or read_access.allow_dms?}
+    C -- yes --> OK[allowed]
+    C -- no --> X[blocked: exit 7 or hidden]
+    B -- no --> D{private channel?}
+    D -- yes --> E{name matches<br/>read_access.private_channels?}
+    E -- no --> X
+    E -- yes --> F
+    D -- no --> F{external channel?}
+    F -- yes --> G{name matches<br/>read_access.external_channels?}
+    G -- no --> X
+    G -- yes --> OK
+    F -- no --> OK
+```
 
 ## Agent Skill
 
@@ -148,7 +202,8 @@ slack channels --all --dms --sort popularity --limit 50
 
 # History & threads (ID, '#channel', @user, or Slack permalink)
 slack history '#general' --since 24h --limit 30
-slack history @alice --limit 7d --include-activity
+slack --allow-dms history @alice --limit 7d
+slack --allow-dms history @alice --limit 7d --include-activity
 slack thread "https://acme.slack.com/archives/C01234567/p1733900000123456"
 slack thread '#general' 1733900000.123456 --limit 50
 
@@ -205,6 +260,7 @@ slack --allow-write usergroups set-members S01234567 U01,U02
 | `4` | Rate limited (check `hint` for `retry_after`) |
 | `5` | Channel, thread, user, or workspace not found |
 | `6` | Write blocked by safety policy |
+| `7` | Read blocked by read policy (DM, private channel, or external channel) |
 
 ## Development
 

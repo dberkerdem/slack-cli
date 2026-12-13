@@ -4,132 +4,23 @@ use std::fs;
 use std::process::Command;
 use std::time::Duration;
 
-use common::{MockResponse, MockSlackServer, TempDir, TestFactory};
+use common::{MockResponse, MockSlackServer, TempDir, TestFactory, seed_users_and_channels};
 use serde_json::{Value, json};
-use slack::cli::{ClientFactory, LiveClientFactory, run_cli, use_json};
+use slack::cli::{ClientFactory, LiveClientFactory, run_cli_with_env, use_json};
 use slack::client::{SlackClient, SlackEndpoints, default_cache_dir};
-use slack::policy::WritePolicy;
+use slack::policy::{ReadPolicy, WritePolicy};
 
 fn run_cmd(factory: &TestFactory, tty: bool, args: &[&str]) -> (u8, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let os_args = args.iter().map(std::ffi::OsString::from).collect();
-    let code = run_cli(os_args, tty, factory, &mut out, &mut err);
+    let env = common::config_env(&factory.cache_dir, common::OPEN_READ_TOML);
+    let code = run_cli_with_env(os_args, tty, &env, factory, &mut out, &mut err);
     (
         code,
         String::from_utf8(out).unwrap(),
         String::from_utf8(err).unwrap(),
     )
-}
-
-fn seed_users_and_channels(server: &MockSlackServer) {
-    server.on_api("users.info", |req| {
-        let uid = req.form_params().get("user").cloned().unwrap_or_default();
-        match uid.as_str() {
-            "U01MIKE01" => json!({
-                "ok": true,
-                "user": {
-                    "id": "U01MIKE01",
-                    "name": "mike.christopher",
-                    "real_name": "Mike Christopher",
-                    "profile": {
-                        "display_name_normalized": "mike",
-                        "real_name": "Mike Christopher",
-                        "email": "mike@example.com",
-                        "title": "Staff Eng"
-                    },
-                    "is_bot": false
-                }
-            }),
-            "U01ALICE1" => json!({
-                "ok": true,
-                "user": {
-                    "id": "U01ALICE1",
-                    "name": "",
-                    "profile": {
-                        "display_name": "Alice Display",
-                        "real_name": "Alice Smith"
-                    },
-                    "is_bot": false
-                }
-            }),
-            _ => json!({"ok": false, "error": "user_not_found"}),
-        }
-    });
-
-    server.on_api("users.conversations", |req| {
-        let cursor = req.form_params().get("cursor").cloned().unwrap_or_default();
-        if cursor.is_empty() {
-            json!({
-                "ok": true,
-                "channels": [
-                    {
-                        "id": "C01INFRA1",
-                        "name": "infra",
-                        "is_private": false,
-                        "num_members": 42,
-                        "topic": {"value": "Kubernetes and Nomad"},
-                        "purpose": {"value": "Fleet ops"}
-                    },
-                    {
-                        "id": "C01PRIV01",
-                        "name": "platform-secret",
-                        "is_private": true,
-                        "num_members": 8
-                    },
-                    {
-                        "id": "C01EXT001",
-                        "name": "ext-partner",
-                        "is_private": false,
-                        "is_ext_shared": true,
-                        "num_members": 15
-                    },
-                    {
-                        "id": "D01MIKEDM",
-                        "is_im": true,
-                        "user": "U01MIKE01"
-                    },
-                    {
-                        "id": "D01NOUSER",
-                        "is_im": true
-                    },
-                    {
-                        "id": "G01MPIM01",
-                        "name": "mpdm-mike--alice-1",
-                        "is_private": true,
-                        "is_mpim": true,
-                        "num_members": 3
-                    },
-                    {"name": "missing-id-ignored"}
-                ],
-                "response_metadata": {"next_cursor": "page2"}
-            })
-        } else {
-            json!({
-                "ok": true,
-                "channels": [
-                    {
-                        "id": "C01GEN001",
-                        "name": "general",
-                        "is_private": false,
-                        "num_members": 200
-                    }
-                ],
-                "response_metadata": {"next_cursor": ""}
-            })
-        }
-    });
-
-    server.on_api("conversations.list", |_| {
-        json!({
-            "ok": true,
-            "channels": [
-                {"id": "C01INFRA1", "name": "infra", "is_private": false, "num_members": 42},
-                {"id": "C01PUBNEW", "name": "public-unjoined", "is_private": false, "num_members": 99}
-            ],
-            "response_metadata": {"next_cursor": ""}
-        })
-    });
 }
 
 #[test]
@@ -141,10 +32,13 @@ fn binary_smoke_and_schema_and_help_and_error_output() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["cli"], "slack");
     assert!(v["exit_codes"]["6"].as_str().unwrap().contains("write"));
+    assert!(v["exit_codes"]["7"].as_str().unwrap().contains("read"));
 
     let help = Command::new(bin).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("--read-only"));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--read-only"));
+    assert!(help_text.contains("--allow-dms"));
 
     let bad = Command::new(bin)
         .arg("--definitely-unknown-flag")
@@ -2580,6 +2474,7 @@ fn config_and_doctor_cli_end_to_end() {
             &cli,
             c,
             WritePolicy::default(),
+            ReadPolicy::default(),
             json_mode,
             &factory,
             &mut out,

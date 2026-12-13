@@ -4,18 +4,202 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use slack::cli::ClientFactory;
 use slack::client::{SlackClient, SlackEndpoints};
+use slack::config::ConfigEnv;
 use slack::error::Result;
 use slack::policy::WritePolicy;
 use slack::session::SlackSession;
+
+pub const OPEN_READ_TOML: &str =
+    "[read_access]\nallow_dms = true\nprivate_channels = [\"*\"]\nexternal_channels = [\"*\"]\n";
+
+/// Writes `<root>/slack-home/slack.toml` and returns a ConfigEnv using it (home = root).
+pub fn config_env(root: &Path, toml: &str) -> ConfigEnv {
+    let slack_home = root.join("slack-home");
+    fs::create_dir_all(&slack_home).unwrap();
+    fs::write(slack_home.join("slack.toml"), toml).unwrap();
+    ConfigEnv {
+        home: Some(root.to_path_buf()),
+        slack_home: Some(slack_home),
+        slack_config: None,
+        slack_cache_dir: None,
+    }
+}
+
+pub fn seed_users_and_channels(server: &MockSlackServer) {
+    server.on_api("users.info", |req| {
+        let uid = req.form_params().get("user").cloned().unwrap_or_default();
+        match uid.as_str() {
+            "U01MIKE01" => json!({
+                "ok": true,
+                "user": {
+                    "id": "U01MIKE01",
+                    "name": "mike.christopher",
+                    "real_name": "Mike Christopher",
+                    "profile": {
+                        "display_name_normalized": "mike",
+                        "real_name": "Mike Christopher",
+                        "email": "mike@example.com",
+                        "title": "Staff Eng"
+                    },
+                    "is_bot": false
+                }
+            }),
+            "U01ALICE1" => json!({
+                "ok": true,
+                "user": {
+                    "id": "U01ALICE1",
+                    "name": "",
+                    "profile": {
+                        "display_name": "Alice Display",
+                        "real_name": "Alice Smith"
+                    },
+                    "is_bot": false
+                }
+            }),
+            _ => json!({"ok": false, "error": "user_not_found"}),
+        }
+    });
+
+    server.on_api("users.conversations", |req| {
+        let cursor = req.form_params().get("cursor").cloned().unwrap_or_default();
+        if cursor.is_empty() {
+            json!({
+                "ok": true,
+                "channels": [
+                    {
+                        "id": "C01INFRA1",
+                        "name": "infra",
+                        "is_private": false,
+                        "num_members": 42,
+                        "topic": {"value": "Kubernetes and Nomad"},
+                        "purpose": {"value": "Fleet ops"}
+                    },
+                    {
+                        "id": "C01PRIV01",
+                        "name": "platform-secret",
+                        "is_private": true,
+                        "num_members": 8
+                    },
+                    {
+                        "id": "C01EXT001",
+                        "name": "ext-partner",
+                        "is_private": false,
+                        "is_ext_shared": true,
+                        "num_members": 15
+                    },
+                    {
+                        "id": "D01MIKEDM",
+                        "is_im": true,
+                        "user": "U01MIKE01"
+                    },
+                    {
+                        "id": "D01NOUSER",
+                        "is_im": true
+                    },
+                    {
+                        "id": "G01MPIM01",
+                        "name": "mpdm-mike--alice-1",
+                        "is_private": true,
+                        "is_mpim": true,
+                        "num_members": 3
+                    },
+                    {"name": "missing-id-ignored"}
+                ],
+                "response_metadata": {"next_cursor": "page2"}
+            })
+        } else {
+            json!({
+                "ok": true,
+                "channels": [
+                    {
+                        "id": "C01GEN001",
+                        "name": "general",
+                        "is_private": false,
+                        "num_members": 200
+                    }
+                ],
+                "response_metadata": {"next_cursor": ""}
+            })
+        }
+    });
+
+    server.on_api("conversations.list", |_| {
+        json!({
+            "ok": true,
+            "channels": [
+                {"id": "C01INFRA1", "name": "infra", "is_private": false, "num_members": 42},
+                {"id": "C01PUBNEW", "name": "public-unjoined", "is_private": false, "num_members": 99}
+            ],
+            "response_metadata": {"next_cursor": ""}
+        })
+    });
+
+    server.on_api("conversations.info", |req| {
+        let id = req
+            .form_params()
+            .get("channel")
+            .cloned()
+            .unwrap_or_default();
+        let ch = match id.as_str() {
+            "C01INFRA1" => json!({
+                "id": "C01INFRA1",
+                "name": "infra",
+                "is_private": false,
+                "is_ext_shared": false
+            }),
+            "C01PRIV01" => json!({
+                "id": "C01PRIV01",
+                "name": "platform-secret",
+                "is_private": true,
+                "is_ext_shared": false
+            }),
+            "C01EXT001" => json!({
+                "id": "C01EXT001",
+                "name": "ext-partner",
+                "is_private": false,
+                "is_ext_shared": true
+            }),
+            "D01MIKEDM" => json!({
+                "id": "D01MIKEDM",
+                "is_im": true,
+                "user": "U01MIKE01"
+            }),
+            "D01NOUSER" => json!({
+                "id": "D01NOUSER",
+                "is_im": true
+            }),
+            "G01MPIM01" => json!({
+                "id": "G01MPIM01",
+                "name": "mpdm-mike--alice-1",
+                "is_private": true,
+                "is_mpim": true,
+                "is_ext_shared": false
+            }),
+            "C01GEN001" => json!({
+                "id": "C01GEN001",
+                "name": "general",
+                "is_private": false,
+                "is_ext_shared": false
+            }),
+            _ => json!({
+                "id": id,
+                "name": id.to_ascii_lowercase(),
+                "is_private": false,
+                "is_ext_shared": false
+            }),
+        };
+        json!({ "ok": true, "channel": ch })
+    });
+}
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 

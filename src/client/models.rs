@@ -73,6 +73,10 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -98,6 +102,8 @@ pub struct MessagePage {
 pub struct SearchPage {
     pub total: u64,
     pub returned: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub hidden_by_read_policy: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
     pub messages: Vec<CleanMessage>,
@@ -119,6 +125,8 @@ pub struct UnreadChannel {
 #[derive(Debug, Clone, Serialize)]
 pub struct UnreadsResult {
     pub unread_channels: Vec<UnreadChannel>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub hidden_by_read_policy: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<CleanMessage>>,
 }
@@ -138,6 +146,8 @@ pub struct SavedItem {
 #[derive(Debug, Clone, Serialize)]
 pub struct SavedListResult {
     pub items: Vec<SavedItem>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub hidden_by_read_policy: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub messages: Option<Vec<CleanMessage>>,
 }

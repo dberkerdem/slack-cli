@@ -9,6 +9,7 @@ pub enum ErrorKind {
     RateLimited = 4,
     NotFound = 5,
     WriteBlocked = 6,
+    ReadBlocked = 7,
 }
 
 impl ErrorKind {
@@ -62,6 +63,10 @@ impl SlackError {
     pub fn write_blocked(msg: impl Into<String>, hint: impl Into<Option<String>>) -> Self {
         Self::new(ErrorKind::WriteBlocked, msg, hint)
     }
+
+    pub fn read_blocked(msg: impl Into<String>, hint: impl Into<Option<String>>) -> Self {
+        Self::new(ErrorKind::ReadBlocked, msg, hint)
+    }
 }
 
 impl fmt::Display for SlackError {
@@ -107,6 +112,7 @@ mod tests {
         assert_eq!(SlackError::rate_limited(10).code, 4);
         assert_eq!(SlackError::not_found("n", None).code, 5);
         assert_eq!(SlackError::write_blocked("w", None).code, 6);
+        assert_eq!(SlackError::read_blocked("r", None).code, 7);
         assert_eq!(SlackError::general("boom").to_string(), "boom");
 
         let io_err = SlackError::from(std::io::Error::new(

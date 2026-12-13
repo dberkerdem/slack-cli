@@ -244,6 +244,174 @@ impl WritePolicy {
     }
 }
 
+/// Name allowlist for one conversation class (`"*"` or full-name regexes).
+#[derive(Debug, Clone, Default)]
+pub struct ChannelNameRules {
+    allow_all: bool,
+    patterns: Vec<regex::Regex>,
+    entries: Vec<String>,
+}
+
+impl ChannelNameRules {
+    /// `key` is the config key name, used only in the error message.
+    pub fn parse(key: &str, entries: &[String]) -> Result<Self> {
+        let mut allow_all = false;
+        let mut patterns = Vec::new();
+        let mut normalized = Vec::new();
+        for raw in entries {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let entry = trimmed.strip_prefix('#').unwrap_or(trimmed);
+            if entry.is_empty() {
+                continue;
+            }
+            if entry == "*" {
+                allow_all = true;
+                normalized.push("*".to_string());
+            } else {
+                let re = regex::Regex::new(&format!("^(?:{entry})$")).map_err(|err| {
+                    SlackError::usage(
+                        format!("invalid pattern '{entry}' in read_access.{key}: {err}"),
+                        Some(
+                            "Use \"*\" for all, an exact channel name, or a regex matched against the full channel name."
+                                .into(),
+                        ),
+                    )
+                })?;
+                patterns.push(re);
+                normalized.push(entry.to_string());
+            }
+        }
+        Ok(Self {
+            allow_all,
+            patterns,
+            entries: normalized,
+        })
+    }
+
+    pub fn allows(&self, name: Option<&str>) -> bool {
+        self.allow_all
+            || name.is_some_and(|n| {
+                let n = n.trim_start_matches('#');
+                self.patterns.iter().any(|re| re.is_match(n))
+            })
+    }
+
+    /// `"*"` when allow_all, `"none"` when empty, else entries joined with `", "`.
+    pub fn describe(&self) -> String {
+        if self.allow_all {
+            "*".to_string()
+        } else if self.entries.is_empty() {
+            "none".to_string()
+        } else {
+            self.entries.join(", ")
+        }
+    }
+}
+
+/// Read guards: DMs, private channels, external channels. Default blocks all three.
+#[derive(Debug, Clone, Default)]
+pub struct ReadPolicy {
+    pub allow_dms: bool,
+    pub private_channels: ChannelNameRules,
+    pub external_channels: ChannelNameRules,
+}
+
+impl ReadPolicy {
+    pub fn from_sources(
+        cli_allow_dms: bool,
+        env_allow_dms: Option<&str>,
+        cfg_allow_dms: bool,
+        cfg_private_channels: &[String],
+        cfg_external_channels: &[String],
+    ) -> Result<Self> {
+        let allow_dms = cli_allow_dms || cfg_allow_dms || is_truthy(env_allow_dms);
+        let private_channels = ChannelNameRules::parse("private_channels", cfg_private_channels)?;
+        let external_channels =
+            ChannelNameRules::parse("external_channels", cfg_external_channels)?;
+        Ok(Self {
+            allow_dms,
+            private_channels,
+            external_channels,
+        })
+    }
+
+    /// Reads `SLACK_ALLOW_DMS` from the process env, then calls `from_sources`.
+    pub fn from_env_and_config(
+        cli_allow_dms: bool,
+        cfg_allow_dms: bool,
+        cfg_private_channels: &[String],
+        cfg_external_channels: &[String],
+    ) -> Result<Self> {
+        let env_dms = std::env::var("SLACK_ALLOW_DMS").ok();
+        Self::from_sources(
+            cli_allow_dms,
+            env_dms.as_deref(),
+            cfg_allow_dms,
+            cfg_private_channels,
+            cfg_external_channels,
+        )
+    }
+
+    pub fn check_dm(&self, id: &str) -> Result<()> {
+        if self.allow_dms {
+            return Ok(());
+        }
+        Err(SlackError::read_blocked(
+            format!("refusing to read direct message '{id}': DM reads are disabled by default"),
+            Some(
+                "Pass --allow-dms, set SLACK_ALLOW_DMS=1, or set read_access.allow_dms = true in slack.toml."
+                    .into(),
+            ),
+        ))
+    }
+
+    pub fn check_read(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        is_dm: bool,
+        is_private: bool,
+        is_external: bool,
+    ) -> Result<()> {
+        if is_dm {
+            return self.check_dm(id);
+        }
+        let label = match name
+            .map(|n| n.trim_start_matches('#'))
+            .filter(|n| !n.is_empty())
+        {
+            Some(n) => format!("#{n}"),
+            None => id.to_string(),
+        };
+        if is_private && !self.private_channels.allows(name) {
+            return Err(SlackError::read_blocked(
+                format!(
+                    "refusing to read private channel '{label}': not allowed by read_access.private_channels"
+                ),
+                Some(
+                    "Add its name, a regex, or \"*\" to read_access.private_channels in slack.toml."
+                        .into(),
+                ),
+            ));
+        }
+        if is_external && !self.external_channels.allows(name) {
+            return Err(SlackError::read_blocked(
+                format!(
+                    "refusing to read external channel '{label}': not allowed by read_access.external_channels"
+                ),
+                Some(
+                    "Add its name, a regex, or \"*\" to read_access.external_channels in slack.toml."
+                        .into(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

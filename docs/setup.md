@@ -16,7 +16,7 @@ Download the tarball for your Mac architecture from the [Releases page](https://
 - Intel: `x86_64-apple-darwin`
 
 ```bash
-VERSION="v0.2.0"
+VERSION="v0.3.0"
 ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ]; then
   TARGET="aarch64-apple-darwin"

@@ -5,8 +5,15 @@ pub fn schema_json() -> Value {
         "cli": "slack",
         "version": env!("CARGO_PKG_VERSION"),
         "config_file": "~/.slack/slack.toml",
-        "env_overrides": ["SLACK_HOME", "SLACK_CONFIG", "SLACK_CACHE_DIR", "SLACK_READ_ONLY", "SLACK_ALLOW_WRITE", "SLACK_ALLOWED_CHANNELS"],
+        "env_overrides": ["SLACK_HOME", "SLACK_CONFIG", "SLACK_CACHE_DIR", "SLACK_READ_ONLY", "SLACK_ALLOW_WRITE", "SLACK_ALLOWED_CHANNELS", "SLACK_ALLOW_DMS"],
         "default_mode": "read-only (writes blocked unless --allow-write is passed; --read-only hard-locks read-only; send additionally requires --yes)",
+        "read_policy": {
+            "dms": "DMs and group DMs are blocked by default. Enable with --allow-dms, SLACK_ALLOW_DMS=1, or read_access.allow_dms = true in slack.toml.",
+            "private_channels": "Blocked unless the channel name matches an entry of read_access.private_channels (default []). Entry: \"*\" for all, or a regex matched against the full channel name.",
+            "external_channels": "Slack Connect channels. Blocked unless the channel name matches an entry of read_access.external_channels (default []). Same entry syntax.",
+            "applies_to": "history, thread, search, unreads, saved list, download. A directly targeted blocked conversation fails with exit code 7; search, unreads, and saved list drop blocked items and report hidden_by_read_policy.",
+            "not_covered": "channels listing (names only) and write commands (see write policy)"
+        },
         "output_behavior": "Emits JSON automatically when stdout is not a TTY or --json is passed; compact text on interactive TTY or --text.",
         "exit_codes": {
             "0": "ok",
@@ -15,7 +22,8 @@ pub fn schema_json() -> Value {
             "3": "auth, local Slack app missing, or macOS Keychain error",
             "4": "rate limited (check hint for retry_after seconds)",
             "5": "channel, thread, user, or workspace not found",
-            "6": "write operation blocked by safety policy (--read-only, missing --allow-write, missing --yes, or channel policy)"
+            "6": "write operation blocked by safety policy (--read-only, missing --allow-write, missing --yes, or channel policy)",
+            "7": "read blocked by read policy (DMs, private channels, or external channels not allowed)"
         },
         "error_envelope": {
             "code": "integer exit code",
@@ -28,7 +36,8 @@ pub fn schema_json() -> Value {
             { "flag": "--team <ID|NAME>", "description": "Select workspace when signed into multiple Slack workspaces" },
             { "flag": "--read-only", "description": "Hard-lock read-only mode (overrides --allow-write and SLACK_ALLOW_WRITE)" },
             { "flag": "--allow-write", "description": "Enable write/mutating commands (also via SLACK_ALLOW_WRITE=1)" },
-            { "flag": "--allow-channels <LIST>", "description": "Channel ID allowlist ('C1,C2') or negated denylist ('!C1,!C2') for writes (also via SLACK_ALLOWED_CHANNELS)" }
+            { "flag": "--allow-channels <LIST>", "description": "Channel ID allowlist ('C1,C2') or negated denylist ('!C1,!C2') for writes (also via SLACK_ALLOWED_CHANNELS)" },
+            { "flag": "--allow-dms", "description": "Allow reading DMs and group DMs (also via SLACK_ALLOW_DMS=1 or read_access.allow_dms = true)" }
         ],
         "commands": [
             {
@@ -149,7 +158,7 @@ pub fn schema_json() -> Value {
                 "name": "doctor",
                 "mutating": false,
                 "usage": "slack doctor",
-                "description": "Check config, cache directory, Slack desktop storage, Keychain tool, live session auth, and write policy."
+                "description": "Check config, cache directory, Slack desktop storage, Keychain tool, live session auth, write policy, and read policy."
             },
             {
                 "name": "schema",

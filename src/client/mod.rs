@@ -23,7 +23,7 @@ pub use models::*;
 
 use crate::config::AppConfig;
 use crate::error::{Result, SlackError};
-use crate::policy::WritePolicy;
+use crate::policy::{ReadPolicy, WritePolicy};
 use crate::session::{SlackSession, build_http_client_with_timeout};
 
 #[derive(Debug, Clone)]
@@ -62,17 +62,26 @@ pub(super) struct CachedUserEntry {
     pub user: UserInfo,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ChannelMeta {
+    pub name: String,
+    pub is_dm: bool,
+    pub private: bool,
+    pub external: bool,
+}
+
 pub struct SlackClient {
     pub session: SlackSession,
     endpoints: SlackEndpoints,
     pub policy: WritePolicy,
+    pub read_policy: ReadPolicy,
     cache_dir: PathBuf,
     channel_cache_ttl_secs: u64,
     user_cache_ttl_secs: u64,
     http: Client,
     user_cache: CachedUsers,
     user_cache_dirty: bool,
-    channel_names_cache: BTreeMap<String, String>,
+    channel_meta_cache: BTreeMap<String, ChannelMeta>,
     max_retries: usize,
     sleep_fn: Box<dyn FnMut(Duration)>,
 }
@@ -118,13 +127,14 @@ impl SlackClient {
             session,
             endpoints,
             policy,
+            read_policy: ReadPolicy::default(),
             cache_dir,
             channel_cache_ttl_secs: DEFAULT_CHANNEL_CACHE_TTL_SECS,
             user_cache_ttl_secs: DEFAULT_USER_CACHE_TTL_SECS,
             http: build_http_client_with_timeout(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS)),
             user_cache,
             user_cache_dirty: false,
-            channel_names_cache: BTreeMap::new(),
+            channel_meta_cache: BTreeMap::new(),
             max_retries,
             sleep_fn,
         };
@@ -157,7 +167,15 @@ impl SlackClient {
                 && now.saturating_sub(cached.fetched_at) < self.channel_cache_ttl_secs
             {
                 for ch in cached.channels {
-                    self.channel_names_cache.insert(ch.id, ch.name);
+                    self.channel_meta_cache.insert(
+                        ch.id,
+                        ChannelMeta {
+                            name: ch.name,
+                            is_dm: ch.is_im || ch.is_mpim,
+                            private: ch.private,
+                            external: ch.is_ext_shared,
+                        },
+                    );
                 }
             }
         }

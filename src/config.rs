@@ -30,6 +30,12 @@ pub const SAMPLE_CONFIG: &str = "\
 # http_timeout_secs = 20                # HTTP request timeout in seconds
 # read_only = false                     # set true to hard-lock read-only mode
 # allow_channels = \"\"                   # optional channel allowlist ('C1,C2') or denylist ('!C1,!C2')
+
+[read_access]
+# Read guards. Everything here is blocked by default.
+# allow_dms = false                     # true = allow reading DMs and group DMs (also --allow-dms / SLACK_ALLOW_DMS=1)
+# private_channels = []                 # private channel names allowed for reading: [\"*\"] for all, exact names, or regexes ([\"team-infra\", \"proj-.*\"])
+# external_channels = []                # Slack Connect (externally shared) channel names allowed for reading: same syntax
 ";
 
 #[derive(Debug, Default, Deserialize)]
@@ -39,6 +45,8 @@ struct RawConfig {
     paths: RawPathsConfig,
     #[serde(default)]
     defaults: RawDefaultsConfig,
+    #[serde(default)]
+    read_access: RawReadAccessConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -59,6 +67,22 @@ struct RawDefaultsConfig {
     http_timeout_secs: Option<u64>,
     read_only: Option<bool>,
     allow_channels: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReadAccessConfig {
+    allow_dms: Option<bool>,
+    private_channels: Option<Vec<String>>,
+    external_channels: Option<Vec<String>>,
+}
+
+/// Resolved read guards controlled by `[read_access]` in `~/.slack/slack.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ReadAccessConfig {
+    pub allow_dms: bool,
+    pub private_channels: Vec<String>,
+    pub external_channels: Vec<String>,
 }
 
 /// Resolved filesystem paths controlled by `~/.slack/slack.toml`.
@@ -92,6 +116,7 @@ pub struct AppConfig {
     pub config_loaded: bool,
     pub paths: PathsConfig,
     pub defaults: DefaultsConfig,
+    pub read_access: ReadAccessConfig,
 }
 
 /// Environment snapshot for deterministic config loading without mutating process env.
@@ -233,6 +258,15 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let normalize_list = |entries: Option<Vec<String>>| -> Vec<String> {
+            entries
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+
         Ok(Self {
             config_loaded,
             paths: PathsConfig {
@@ -256,6 +290,11 @@ impl AppConfig {
                 http_timeout_secs,
                 read_only: raw.defaults.read_only.unwrap_or(false),
                 allow_channels,
+            },
+            read_access: ReadAccessConfig {
+                allow_dms: raw.read_access.allow_dms.unwrap_or(false),
+                private_channels: normalize_list(raw.read_access.private_channels),
+                external_channels: normalize_list(raw.read_access.external_channels),
             },
         })
     }
@@ -346,6 +385,9 @@ mod tests {
         assert_eq!(cfg.paths.cache_dir, slack_home.join(".cache/slack"));
         assert_eq!(cfg.defaults.channel_cache_ttl_secs, 900);
         assert!(!cfg.defaults.read_only);
+        assert!(!cfg.read_access.allow_dms);
+        assert!(cfg.read_access.private_channels.is_empty());
+        assert!(cfg.read_access.external_channels.is_empty());
 
         // Without SLACK_HOME, cache_dir defaults to $HOME/.cache/slack
         let home_only = ConfigEnv {
@@ -382,6 +424,11 @@ max_retries = 4
 http_timeout_secs = 15
 read_only = true
 allow_channels = "!C01GEN"
+
+[read_access]
+allow_dms = true
+private_channels = [" team-infra ", ""]
+external_channels = ["*"]
 "#,
         )
         .unwrap();
@@ -398,6 +445,9 @@ allow_channels = "!C01GEN"
         assert_eq!(loaded.defaults.http_timeout_secs, 15);
         assert!(loaded.defaults.read_only);
         assert_eq!(loaded.defaults.allow_channels.as_deref(), Some("!C01GEN"));
+        assert!(loaded.read_access.allow_dms);
+        assert_eq!(loaded.read_access.private_channels, vec!["team-infra"]);
+        assert_eq!(loaded.read_access.external_channels, vec!["*"]);
 
         // SLACK_CACHE_DIR env var overrides slack.toml cache_dir
         let env_override = ConfigEnv {
@@ -416,6 +466,12 @@ allow_channels = "!C01GEN"
 
         // Unknown field rejected
         fs::write(&path, "[defaults]\nunknown_knob = 1\n").unwrap();
+        assert_eq!(AppConfig::load_from_env(&env).unwrap_err().code, 2);
+
+        // Invalid read_access type and unknown field rejected
+        fs::write(&path, "[read_access]\nprivate_channels = \"x\"\n").unwrap();
+        assert_eq!(AppConfig::load_from_env(&env).unwrap_err().code, 2);
+        fs::write(&path, "[read_access]\nunknown = 1\n").unwrap();
         assert_eq!(AppConfig::load_from_env(&env).unwrap_err().code, 2);
 
         // Zero timeout / file bytes rejected

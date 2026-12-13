@@ -56,6 +56,7 @@ impl SlackClient {
             cached_mine.into_iter().map(|c| (c.id.clone(), c)).collect();
 
         let mut unread_channels: Vec<UnreadChannel> = Vec::new();
+        let mut hidden = 0usize;
 
         let sections = [
             ("ims", "dm"),
@@ -118,6 +119,15 @@ impl SlackClient {
                 };
 
                 if !types.iter().any(|t| *t == "all" || *t == channel_type) {
+                    continue;
+                }
+
+                let readable = match base_kind {
+                    "dm" | "group_dm" => self.read_policy.allow_dms,
+                    _ => self.check_readable(cid).is_ok(),
+                };
+                if !readable {
+                    hidden += 1;
                     continue;
                 }
 
@@ -190,6 +200,7 @@ impl SlackClient {
             self.flush_user_cache();
             return Ok(UnreadsResult {
                 unread_channels,
+                hidden_by_read_policy: hidden,
                 messages: None,
             });
         }
@@ -230,6 +241,7 @@ impl SlackClient {
         self.flush_user_cache();
         Ok(UnreadsResult {
             unread_channels,
+            hidden_by_read_policy: hidden,
             messages: Some(all_messages),
         })
     }
@@ -237,6 +249,7 @@ impl SlackClient {
     pub fn saved_list(&mut self, opts: SavedListOpts<'_>) -> Result<SavedListResult> {
         let mut items = Vec::new();
         let mut messages = Vec::new();
+        let mut hidden = 0usize;
         let mut cursor = String::new();
         let limit = opts.limit.max(1);
 
@@ -265,6 +278,10 @@ impl SlackClient {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if self.check_readable(&item_id).is_err() {
+                    hidden += 1;
+                    continue;
+                }
                 let ts = item
                     .get("ts")
                     .and_then(Value::as_str)
@@ -298,9 +315,9 @@ impl SlackClient {
                     .unwrap_or("")
                     .to_string();
                 let channel_name = self
-                    .channel_names_cache
+                    .channel_meta_cache
                     .get(&item_id)
-                    .cloned()
+                    .map(|m| m.name.clone())
                     .unwrap_or_else(|| item_id.clone());
 
                 items.push(SavedItem {
@@ -436,6 +453,7 @@ impl SlackClient {
         self.flush_user_cache();
         Ok(SavedListResult {
             items,
+            hidden_by_read_policy: hidden,
             messages: if opts.include_messages {
                 Some(messages)
             } else {

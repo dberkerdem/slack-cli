@@ -3,11 +3,129 @@ use std::fs;
 
 use serde_json::Value;
 
-use super::{CachedChannels, ChannelInfo, ChannelPage, ListChannelsOpts, SlackClient};
+use super::{CachedChannels, ChannelInfo, ChannelMeta, ChannelPage, ListChannelsOpts, SlackClient};
 use crate::error::{Result, SlackError};
 use crate::format::{decode_cursor, encode_cursor, now_unix_secs};
 
 impl SlackClient {
+    fn parse_channel(&mut self, ch: &Value) -> Option<ChannelInfo> {
+        let id = ch.get("id").and_then(Value::as_str)?;
+        let is_im = ch.get("is_im").and_then(Value::as_bool).unwrap_or(false);
+        let is_mpim = ch.get("is_mpim").and_then(Value::as_bool).unwrap_or(false);
+        let dm_user_id = if is_im {
+            ch.get("user").and_then(Value::as_str).map(str::to_string)
+        } else {
+            None
+        };
+        let name = if is_im {
+            if let Some(uid) = dm_user_id.as_deref() {
+                format!("@{}", self.resolve_user_label(uid))
+            } else {
+                id.to_string()
+            }
+        } else {
+            ch.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_string()
+        };
+        let topic = ch
+            .pointer("/topic/value")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let purpose = ch
+            .pointer("/purpose/value")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let member_count = ch.get("num_members").and_then(Value::as_u64).unwrap_or(0);
+        let private = ch
+            .get("is_private")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_ext_shared = ch
+            .get("is_ext_shared")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.channel_meta_cache.insert(
+            id.to_string(),
+            ChannelMeta {
+                name: name.clone(),
+                is_dm: is_im || is_mpim,
+                private,
+                external: is_ext_shared,
+            },
+        );
+        Some(ChannelInfo {
+            id: id.to_string(),
+            name,
+            private,
+            is_im,
+            is_mpim,
+            is_ext_shared,
+            member_count,
+            dm_user_id,
+            topic,
+            purpose,
+            team_id: self.session.team_id.clone(),
+            team: self.session.team.clone(),
+        })
+    }
+
+    /// Make sure `channel_meta_cache` has `channel_id`: cache hit, else one `conversations.info` call.
+    fn ensure_channel_meta(&mut self, channel_id: &str) -> Result<()> {
+        if self.channel_meta_cache.contains_key(channel_id) {
+            return Ok(());
+        }
+        let res = self.api("conversations.info", &[("channel", channel_id)])?;
+        let Some(ch) = res.get("channel") else {
+            return Err(SlackError::not_found(
+                format!("channel '{channel_id}' not found"),
+                None,
+            ));
+        };
+        let Some(info) = self.parse_channel(ch) else {
+            return Err(SlackError::not_found(
+                format!("channel '{channel_id}' not found"),
+                None,
+            ));
+        };
+        if info.id != channel_id {
+            self.channel_meta_cache.insert(
+                channel_id.to_string(),
+                ChannelMeta {
+                    name: info.name,
+                    is_dm: info.is_im || info.is_mpim,
+                    private: info.private,
+                    external: info.is_ext_shared,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Apply the read guards to one conversation ID.
+    pub(super) fn check_readable(&mut self, channel_id: &str) -> Result<()> {
+        if channel_id.is_empty() {
+            return Err(SlackError::not_found("channel '' not found", None));
+        }
+        if channel_id.starts_with('D') {
+            return self.read_policy.check_dm(channel_id);
+        }
+        self.ensure_channel_meta(channel_id)?;
+        let m = &self.channel_meta_cache[channel_id];
+        self.read_policy
+            .check_read(channel_id, Some(&m.name), m.is_dm, m.private, m.external)
+    }
+
+    /// `resolve_channel` + `check_readable`; returns exactly what `resolve_channel` returned.
+    pub(super) fn resolve_readable(&mut self, input: &str) -> Result<(String, Option<String>)> {
+        let (id, name) = self.resolve_channel(input)?;
+        self.check_readable(&id)?;
+        Ok((id, name))
+    }
+
     pub(super) fn fetch_all_channels(
         &mut self,
         all: bool,
@@ -19,6 +137,16 @@ impl SlackClient {
             && let Ok(cached) = serde_json::from_str::<CachedChannels>(&text)
             && now_unix_secs().saturating_sub(cached.fetched_at) < self.channel_cache_ttl_secs
         {
+            for ch in &cached.channels {
+                self.channel_meta_cache
+                    .entry(ch.id.clone())
+                    .or_insert_with(|| ChannelMeta {
+                        name: ch.name.clone(),
+                        is_dm: ch.is_im || ch.is_mpim,
+                        private: ch.private,
+                        external: ch.is_ext_shared,
+                    });
+            }
             return Ok(cached.channels);
         }
 
@@ -43,62 +171,9 @@ impl SlackClient {
             let res = self.api(method, &params)?;
             if let Some(arr) = res.get("channels").and_then(Value::as_array) {
                 for ch in arr {
-                    let Some(id) = ch.get("id").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let is_im = ch.get("is_im").and_then(Value::as_bool).unwrap_or(false);
-                    let is_mpim = ch.get("is_mpim").and_then(Value::as_bool).unwrap_or(false);
-                    let dm_user_id = if is_im {
-                        ch.get("user").and_then(Value::as_str).map(str::to_string)
-                    } else {
-                        None
-                    };
-                    let name = if is_im {
-                        if let Some(uid) = dm_user_id.as_deref() {
-                            format!("@{}", self.resolve_user_label(uid))
-                        } else {
-                            id.to_string()
-                        }
-                    } else {
-                        ch.get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or(id)
-                            .to_string()
-                    };
-                    let topic = ch
-                        .pointer("/topic/value")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let purpose = ch
-                        .pointer("/purpose/value")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let member_count = ch.get("num_members").and_then(Value::as_u64).unwrap_or(0);
-                    let is_ext_shared = ch
-                        .get("is_ext_shared")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    self.channel_names_cache
-                        .insert(id.to_string(), name.clone());
-                    channels.push(ChannelInfo {
-                        id: id.to_string(),
-                        name,
-                        private: ch
-                            .get("is_private")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        is_im,
-                        is_mpim,
-                        is_ext_shared,
-                        member_count,
-                        dm_user_id,
-                        topic,
-                        purpose,
-                        team_id: self.session.team_id.clone(),
-                        team: self.session.team.clone(),
-                    });
+                    if let Some(info) = self.parse_channel(ch) {
+                        channels.push(info);
+                    }
                 }
             }
             let next = res
@@ -220,7 +295,7 @@ impl SlackClient {
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
         if looks_like_id {
-            let name = self.channel_names_cache.get(trimmed).cloned();
+            let name = self.channel_meta_cache.get(trimmed).map(|m| m.name.clone());
             return Ok((trimmed.to_string(), name));
         }
 

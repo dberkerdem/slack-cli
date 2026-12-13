@@ -48,6 +48,24 @@ impl SlackClient {
         let file = info
             .get("file")
             .ok_or_else(|| SlackError::not_found(format!("file '{file_id}' not found"), None))?;
+        let mut share_ids = Vec::new();
+        for key in ["channels", "groups", "ims"] {
+            if let Some(arr) = file.get(key).and_then(Value::as_array) {
+                for id in arr.iter().filter_map(Value::as_str) {
+                    if !id.is_empty() {
+                        share_ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+        if !share_ids.is_empty() && !share_ids.iter().any(|id| self.check_readable(id).is_ok()) {
+            return Err(SlackError::read_blocked(
+                format!(
+                    "refusing to download file '{file_id}': it is only shared in conversations blocked by the read policy"
+                ),
+                Some("Run 'slack doctor' to see the active read policy.".into()),
+            ));
+        }
         let size = file.get("size").and_then(Value::as_u64).unwrap_or(0);
         if size > max_bytes {
             return Err(SlackError::usage(

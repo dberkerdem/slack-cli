@@ -11,11 +11,11 @@ use crate::client::{
     CleanMessage, HistoryOpts, ListChannelsOpts, SavedListOpts, SearchOpts, SendOpts, SlackClient,
     ThreadOpts, UnreadsOpts,
 };
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ConfigEnv};
 use crate::doctor::{self, CheckStatus, DoctorReport};
 use crate::error::{Result, SlackError};
 use crate::format::{now_unix_secs, parse_permalink, parse_time_arg};
-use crate::policy::WritePolicy;
+use crate::policy::{ReadPolicy, WritePolicy};
 use crate::schema::schema_json;
 use crate::session::{
     MACOS_SLACK_KEYCHAIN, SlackSession, discover_sessions, discover_sessions_with_root,
@@ -52,6 +52,10 @@ pub struct Cli {
     /// Channel ID allowlist ('C1,C2') or negated denylist ('!C1,!C2') for writes
     #[arg(long, global = true)]
     pub allow_channels: Option<String>,
+
+    /// Allow reading DMs and group DMs (blocked by default; also SLACK_ALLOW_DMS=1 or read_access.allow_dms)
+    #[arg(long, global = true)]
+    pub allow_dms: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -614,18 +618,20 @@ fn resolve_reaction_target(
 pub fn execute_with_factory(
     cli: &Cli,
     policy: WritePolicy,
+    read_policy: ReadPolicy,
     json_mode: bool,
     factory: &dyn ClientFactory,
     out: &mut dyn Write,
 ) -> Result<()> {
     let cfg = AppConfig::load()?;
-    execute_with_config(cli, &cfg, policy, json_mode, factory, out)
+    execute_with_config(cli, &cfg, policy, read_policy, json_mode, factory, out)
 }
 
 pub fn execute_with_config(
     cli: &Cli,
     cfg: &AppConfig,
     policy: WritePolicy,
+    read_policy: ReadPolicy,
     json_mode: bool,
     factory: &dyn ClientFactory,
     out: &mut dyn Write,
@@ -634,7 +640,9 @@ pub fn execute_with_config(
     let make_client = || -> Result<SlackClient> {
         let sessions = factory.discover_sessions_with_config(cfg)?;
         let session = select_session_from(sessions, effective_team)?;
-        Ok(factory.build_client_with_config(session, policy.clone(), cfg))
+        let mut client = factory.build_client_with_config(session, policy.clone(), cfg);
+        client.read_policy = read_policy.clone();
+        Ok(client)
     };
 
     match &cli.command {
@@ -727,6 +735,13 @@ pub fn execute_with_config(
                         cfg.defaults.http_timeout_secs,
                         cfg.defaults.read_only,
                     );
+                    let _ = writeln!(
+                        out,
+                        "read_access:    allow_dms={} private_channels=[{}] external_channels=[{}]",
+                        cfg.read_access.allow_dms,
+                        cfg.read_access.private_channels.join(", "),
+                        cfg.read_access.external_channels.join(", "),
+                    );
                 }
             }
         },
@@ -736,6 +751,7 @@ pub fn execute_with_config(
             let report = doctor::run_doctor(
                 cfg,
                 &policy,
+                &read_policy,
                 user_home.as_deref(),
                 &MACOS_SLACK_KEYCHAIN,
                 sessions_res,
@@ -940,6 +956,13 @@ pub fn execute_with_config(
                 if let Some(cur) = &page.next_cursor {
                     let _ = writeln!(out, "(more matches; pass --cursor {cur})");
                 }
+                if page.hidden_by_read_policy > 0 {
+                    let _ = writeln!(
+                        out,
+                        "({} hidden by read policy)",
+                        page.hidden_by_read_policy
+                    );
+                }
             }
         }
         Commands::Unreads {
@@ -963,22 +986,27 @@ pub fn execute_with_config(
             })?;
             if json_mode {
                 let _ = writeln!(out, "{}", serde_json::to_string_pretty(&res).unwrap());
-            } else if let Some(msgs) = &res.messages {
-                print_messages_text(out, msgs, true);
-            } else if res.unread_channels.is_empty() {
-                let _ = writeln!(out, "(no unread channels)");
             } else {
-                for uc in &res.unread_channels {
-                    let _ = writeln!(
-                        out,
-                        "{}  {}  [{}]  unread={}{} mentions={}",
-                        uc.channel_id,
-                        uc.channel_name,
-                        uc.channel_type,
-                        uc.unread_count,
-                        if uc.unread_count_capped { "+" } else { "" },
-                        uc.mention_count
-                    );
+                if let Some(msgs) = &res.messages {
+                    print_messages_text(out, msgs, true);
+                } else if res.unread_channels.is_empty() {
+                    let _ = writeln!(out, "(no unread channels)");
+                } else {
+                    for uc in &res.unread_channels {
+                        let _ = writeln!(
+                            out,
+                            "{}  {}  [{}]  unread={}{} mentions={}",
+                            uc.channel_id,
+                            uc.channel_name,
+                            uc.channel_type,
+                            uc.unread_count,
+                            if uc.unread_count_capped { "+" } else { "" },
+                            uc.mention_count
+                        );
+                    }
+                }
+                if res.hidden_by_read_policy > 0 {
+                    let _ = writeln!(out, "({} hidden by read policy)", res.hidden_by_read_policy);
                 }
             }
         }
@@ -1093,16 +1121,25 @@ pub fn execute_with_config(
                     })?;
                     if json_mode {
                         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&res).unwrap());
-                    } else if let Some(msgs) = &res.messages {
-                        print_messages_text(out, msgs, true);
-                    } else if res.items.is_empty() {
-                        let _ = writeln!(out, "(no saved items)");
                     } else {
-                        for it in &res.items {
+                        if let Some(msgs) = &res.messages {
+                            print_messages_text(out, msgs, true);
+                        } else if res.items.is_empty() {
+                            let _ = writeln!(out, "(no saved items)");
+                        } else {
+                            for it in &res.items {
+                                let _ = writeln!(
+                                    out,
+                                    "{}  {}  ts={}  state={}",
+                                    it.item_id, it.channel_name, it.ts, it.state
+                                );
+                            }
+                        }
+                        if res.hidden_by_read_policy > 0 {
                             let _ = writeln!(
                                 out,
-                                "{}  {}  ts={}  state={}",
-                                it.item_id, it.channel_name, it.ts, it.state
+                                "({} hidden by read policy)",
+                                res.hidden_by_read_policy
                             );
                         }
                     }
@@ -1380,6 +1417,24 @@ pub fn run_cli(
     out: &mut dyn Write,
     err_out: &mut dyn Write,
 ) -> u8 {
+    run_cli_with_env(
+        args,
+        stdout_is_tty,
+        &ConfigEnv::from_process(),
+        factory,
+        out,
+        err_out,
+    )
+}
+
+pub fn run_cli_with_env(
+    args: Vec<OsString>,
+    stdout_is_tty: bool,
+    env: &ConfigEnv,
+    factory: &dyn ClientFactory,
+    out: &mut dyn Write,
+    err_out: &mut dyn Write,
+) -> u8 {
     let cli = match Cli::try_parse_from(args) {
         Ok(c) => c,
         Err(err) => {
@@ -1398,7 +1453,7 @@ pub fn run_cli(
         print_schema(out);
         return 0;
     }
-    let cfg = match AppConfig::load() {
+    let cfg = match AppConfig::load_from_env(env) {
         Ok(c) => c,
         Err(err) => {
             if matches!(cli.command, Commands::Doctor) {
@@ -1420,7 +1475,19 @@ pub fn run_cli(
         render_error(&err, json_mode, err_out);
         return (err.code as u8).max(1);
     }
-    match execute_with_config(&cli, &cfg, policy, json_mode, factory, out) {
+    let read_policy = match ReadPolicy::from_env_and_config(
+        cli.allow_dms,
+        cfg.read_access.allow_dms,
+        &cfg.read_access.private_channels,
+        &cfg.read_access.external_channels,
+    ) {
+        Ok(rp) => rp,
+        Err(err) => {
+            render_error(&err, json_mode, err_out);
+            return (err.code as u8).max(1);
+        }
+    };
+    match execute_with_config(&cli, &cfg, policy, read_policy, json_mode, factory, out) {
         Ok(()) => 0,
         Err(err) => {
             render_error(&err, json_mode, err_out);

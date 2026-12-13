@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::config::AppConfig;
-use crate::policy::WritePolicy;
+use crate::policy::{ReadPolicy, WritePolicy};
 use crate::session::{KeychainSource, SlackSession, slack_data_root_from};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -64,6 +64,7 @@ pub fn config_error_report(err: &crate::error::SlackError) -> DoctorReport {
 pub fn run_doctor(
     cfg: &AppConfig,
     policy: &WritePolicy,
+    read_policy: &ReadPolicy,
     user_home: Option<&Path>,
     keychain: &KeychainSource,
     sessions_result: crate::error::Result<Vec<SlackSession>>,
@@ -219,6 +220,23 @@ pub fn run_doctor(
         hint: None,
     });
 
+    // 7. Read guards summary
+    let dms_state = if read_policy.allow_dms {
+        "allowed"
+    } else {
+        "blocked"
+    };
+    checks.push(DoctorCheck {
+        name: "read_policy".into(),
+        status: CheckStatus::Ok,
+        detail: format!(
+            "dms={dms_state}, private_channels={}, external_channels={}",
+            read_policy.private_channels.describe(),
+            read_policy.external_channels.describe(),
+        ),
+        hint: None,
+    });
+
     DoctorReport::from_checks(checks)
 }
 
@@ -264,6 +282,7 @@ mod tests {
         let report = run_doctor(
             &cfg,
             &WritePolicy::default(),
+            &ReadPolicy::default(),
             Some(&home),
             &kc,
             Ok(vec![sess]),
@@ -271,12 +290,22 @@ mod tests {
         assert!(report.ok);
         assert_eq!(report.error_count, 0);
         assert_eq!(report.warn_count, 0);
+        let read_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "read_policy")
+            .expect("read_policy check");
+        assert_eq!(
+            read_check.detail,
+            "dms=blocked, private_channels=none, external_channels=none"
+        );
 
         // Missing Cookies DB produces a warning
         let _ = fs::remove_file(slack_dir.join("Cookies"));
         let warn_rep = run_doctor(
             &cfg,
             &WritePolicy::from_flags_and_env(true, false, Some("!C01"), None, None, None),
+            &ReadPolicy::default(),
             Some(&home),
             &kc,
             Ok(vec![SlackSession {
@@ -301,6 +330,7 @@ mod tests {
         let err_rep = run_doctor(
             &cfg,
             &WritePolicy::default(),
+            &ReadPolicy::default(),
             None,
             &bad_kc,
             Err(SlackError::auth("no auth", None)),
